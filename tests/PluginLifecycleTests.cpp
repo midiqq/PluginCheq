@@ -90,6 +90,12 @@ TEST_CASE("PluginLifecycle: Editor paint & hover before prepareToPlay, Ableton 4
     REQUIRE(typedEd != nullptr);
     for (int iter = 0; iter < 25; ++iter) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (auto* pMode = proc->apvts().getParameter(plugin::ParamID::coherenceMode)) {
+            pMode->setValueNotifyingHost(pMode->convertTo0to1(static_cast<float>(iter % 3)));
+        }
+        if (auto* pThr = proc->apvts().getParameter(plugin::ParamID::coherenceThreshold)) {
+            pThr->setValueNotifyingHost(pThr->convertTo0to1(0.20f * static_cast<float>(iter % 4)));
+        }
         typedEd->tickForTesting();
         if (iter == 10) {
             editor->setSize(1280, 800);

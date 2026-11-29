@@ -22,24 +22,37 @@ void TransferPlotComponent::updateFrame(const dsp::TransferFunctionFrame& frame)
     repaint();
 }
 
-void TransferPlotComponent::setDisplayOptions(bool unwrapPhase, bool showH2, float magRangeDb) {
-    if (unwrapPhase_ != unwrapPhase || showH2_ != showH2 || magRangeDb_ != magRangeDb) {
+void TransferPlotComponent::setDisplayOptions(bool unwrapPhase,
+                                              bool showH2,
+                                              float magRangeDb,
+                                              int coherenceMode,
+                                              float coherenceThreshold) {
+    const auto mode = static_cast<CoherenceViewMode>(std::clamp(coherenceMode, 0, 2));
+    const float clampedThr = std::clamp(coherenceThreshold, 0.0f, 0.90f);
+
+    if (unwrapPhase_ != unwrapPhase
+        || showH2_ != showH2
+        || magRangeDb_ != magRangeDb
+        || coherenceMode_ != mode
+        || std::abs(coherenceThreshold_ - clampedThr) > 1e-4f) {
         unwrapPhase_ = unwrapPhase;
         showH2_ = showH2;
         magRangeDb_ = magRangeDb;
+        coherenceMode_ = mode;
+        coherenceThreshold_ = clampedThr;
         repaint();
     }
 }
 
 void TransferPlotComponent::setSnapshotA(const dsp::TransferFunctionFrame& frame) {
     snapshotA_ = frame;
-    hasSnapshotA_ = (snapshotA_.numBins > 2);
+    hasSnapshotA_ = (snapshotA_.numBins > 2 && snapshotA_.magnitudeDb.size() >= snapshotA_.numBins);
     repaint();
 }
 
 void TransferPlotComponent::setSnapshotB(const dsp::TransferFunctionFrame& frame) {
     snapshotB_ = frame;
-    hasSnapshotB_ = (snapshotB_.numBins > 2);
+    hasSnapshotB_ = (snapshotB_.numBins > 2 && snapshotB_.magnitudeDb.size() >= snapshotB_.numBins);
     repaint();
 }
 
@@ -144,7 +157,115 @@ void TransferPlotComponent::drawFrequencyGrid(juce::Graphics& g,
     }
 }
 
-void TransferPlotComponent::drawMagnitudePanel(juce::Graphics& g, juce::Rectangle<float> area) const {
+void TransferPlotComponent::drawCoherenceWeightedTrace(juce::Graphics& g,
+                                                       juce::Rectangle<float> area,
+                                                       const dsp::TransferFunctionFrame& f,
+                                                       const std::vector<double>& values,
+                                                       float minVal,
+                                                       float maxVal,
+                                                       juce::Colour baseColor,
+                                                       float baseWidth,
+                                                       bool breakOnPhaseWrap) const {
+    if (f.numBins < 2 || f.frequenciesHz.empty() || values.empty() || f.coherence.empty()) {
+        return;
+    }
+
+    scratchCohBand0_.clear();
+    scratchCohBand1_.clear();
+    scratchCohBand2_.clear();
+    scratchCohBlanked_.clear();
+
+    const std::size_t maxK = std::min({f.numBins, f.frequenciesHz.size(), values.size(), f.coherence.size()});
+    const float valSpan = std::max(1e-3f, maxVal - minVal);
+    const float thr = coherenceThreshold_;
+    const float activeSpan = std::max(0.10f, 1.0f - thr);
+
+    bool hasPrev = false;
+    float prevX = 0.0f;
+    float prevY = 0.0f;
+    float prevRawVal = 0.0f;
+    float minCohInStep = 1.0f;
+
+    for (std::size_t k = 1; k < maxK; ++k) {
+        const double freq = f.frequenciesHz[k];
+        if (freq < kMinFreqHz || freq > kMaxFreqHz) continue;
+
+        const float x = freqToX(freq, area.getX(), area.getWidth());
+        const float rawVal = static_cast<float>(values[k]);
+        const float clampedVal = std::clamp(rawVal, minVal, maxVal);
+        const float normY = (maxVal - clampedVal) / valSpan;
+        const float y = area.getY() + normY * area.getHeight();
+        const float binCoh = std::clamp(static_cast<float>(f.coherence[k]), 0.0f, 1.0f);
+
+        if (!hasPrev) {
+            prevX = x;
+            prevY = y;
+            prevRawVal = rawVal;
+            minCohInStep = binCoh;
+            hasPrev = true;
+            continue;
+        }
+
+        minCohInStep = std::min(minCohInStep, binCoh);
+
+        // Sub-pixel horizontal decimation at high frequencies keeps strokes ultra-crisp & dashes uniform
+        if ((x - prevX) < 0.65f && (k + 1 < maxK)) {
+            continue;
+        }
+
+        const bool wrappedJump = breakOnPhaseWrap && (std::abs(rawVal - prevRawVal) > 180.0f);
+        if (!wrappedJump) {
+            if (minCohInStep < thr) {
+                // Below Smaart coherence threshold: 4px screen-space dotted translucent grey trace
+                const int dashPhase = static_cast<int>((x - area.getX()) * 0.25f);
+                if ((dashPhase & 1) == 0) {
+                    scratchCohBlanked_.startNewSubPath(prevX, prevY);
+                    scratchCohBlanked_.lineTo(x, y);
+                }
+            } else {
+                const float normCoh = std::clamp((minCohInStep - thr) / activeSpan, 0.0f, 1.0f);
+                if (normCoh >= 0.66f) {
+                    scratchCohBand0_.startNewSubPath(prevX, prevY);
+                    scratchCohBand0_.lineTo(x, y);
+                } else if (normCoh >= 0.33f) {
+                    scratchCohBand1_.startNewSubPath(prevX, prevY);
+                    scratchCohBand1_.lineTo(x, y);
+                } else {
+                    scratchCohBand2_.startNewSubPath(prevX, prevY);
+                    scratchCohBand2_.lineTo(x, y);
+                }
+            }
+        }
+
+        prevX = x;
+        prevY = y;
+        prevRawVal = rawVal;
+        minCohInStep = binCoh;
+    }
+
+    // Render from lowest confidence to highest confidence so crisp segments sit cleanly on top
+    if (!scratchCohBlanked_.isEmpty()) {
+        g.setColour(Theme::textMuted.withAlpha(0.35f));
+        g.strokePath(scratchCohBlanked_, juce::PathStrokeType(1.15f));
+    }
+    if (!scratchCohBand2_.isEmpty()) {
+        g.setColour(baseColor.interpolatedWith(Theme::textMuted, 0.72f).withAlpha(0.50f));
+        g.strokePath(scratchCohBand2_, juce::PathStrokeType(std::max(1.2f, baseWidth * 0.76f)));
+    }
+    if (!scratchCohBand1_.isEmpty()) {
+        g.setColour(baseColor.interpolatedWith(Theme::textSecondary, 0.38f).withAlpha(0.80f));
+        g.strokePath(scratchCohBand1_, juce::PathStrokeType(std::max(1.35f, baseWidth * 0.90f)));
+    }
+    if (!scratchCohBand0_.isEmpty()) {
+        g.setColour(baseColor);
+        g.strokePath(scratchCohBand0_,
+                     juce::PathStrokeType(baseWidth, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+}
+
+void TransferPlotComponent::drawMagnitudePanel(juce::Graphics& g,
+                                               juce::Rectangle<float> area,
+                                               bool overlayCoherence) const {
     g.setColour(Theme::panelBg);
     g.fillRoundedRectangle(area, 6.0f);
     drawFrequencyGrid(g, area, false);
@@ -160,7 +281,6 @@ void TransferPlotComponent::drawMagnitudePanel(juce::Graphics& g, juce::Rectangl
         g.setColour(std::abs(db) < 0.01f ? Theme::zeroLine : Theme::gridMajor);
         g.drawHorizontalLine(static_cast<int>(y), area.getX(), area.getRight());
 
-        // Draw labels with safe insets to avoid colliding with adjacent panels
         if (db > minDb + 0.1f) {
             float labelY = y - 7.0f;
             if (std::abs(db - maxDb) < 0.1f) labelY = area.getY() + 2.0f;
@@ -172,7 +292,23 @@ void TransferPlotComponent::drawMagnitudePanel(juce::Graphics& g, juce::Rectangl
         }
     }
 
-    // Top-left Apple-style pill badge & legend
+    // Optional right-axis 0.0..1.0 coherence ticks when in Overlay mode
+    if (overlayCoherence) {
+        g.setFont(juce::FontOptions(9.5f, juce::Font::plain));
+        for (float c : {0.25f, 0.50f, 0.75f, 1.0f}) {
+            const float y = area.getY() + (1.0f - c) * area.getHeight();
+            float labelY = y - 7.0f;
+            if (c >= 0.99f) labelY = area.getY() + 2.0f;
+            g.setColour(Theme::traceCoherence.withAlpha(0.75f));
+            g.drawHorizontalLine(static_cast<int>(y), area.getRight() - 5.0f, area.getRight());
+            g.drawText(juce::String(c, 2),
+                       static_cast<int>(area.getRight() + 3.0f), static_cast<int>(labelY),
+                       static_cast<int>(kRightMargin - 4.0f), 14,
+                       juce::Justification::centredLeft, false);
+        }
+    }
+
+    // Top-left pill badge & legend
     const float badgeX = area.getX() + 8.0f;
     const float badgeY = area.getY() + 6.0f;
     g.setColour(Theme::badgeBg);
@@ -184,22 +320,27 @@ void TransferPlotComponent::drawMagnitudePanel(juce::Graphics& g, juce::Rectangl
     g.setFont(juce::FontOptions(10.5f, juce::Font::bold));
     g.drawText("MAGNITUDE (dB)", static_cast<int>(badgeX), static_cast<int>(badgeY), 110, 18, juce::Justification::centred, false);
 
-    // Legend items
     float legX = badgeX + 118.0f;
-    auto drawLegendDot = [&](juce::Colour col, const char* name) {
+    auto drawLegendDot = [&](juce::Colour col, const juce::String& name, int textW) {
         g.setColour(col);
-        g.fillEllipse(legX, badgeY + 5.0f, 6.0f, 6.0f);
+        g.fillEllipse(legX, badgeY + 5.5f, 6.0f, 6.0f);
         legX += 10.0f;
         g.setColour(Theme::textSecondary);
         g.setFont(juce::FontOptions(10.0f, juce::Font::plain));
-        g.drawText(name, static_cast<int>(legX), static_cast<int>(badgeY), 45, 18, juce::Justification::centredLeft, false);
-        legX += 50.0f;
+        g.drawText(name, static_cast<int>(legX), static_cast<int>(badgeY), textW, 18, juce::Justification::centredLeft, false);
+        legX += static_cast<float>(textW + 8);
     };
 
-    drawLegendDot(Theme::traceMagnitude, "H1 (Meas)");
-    if (showH2_) drawLegendDot(Theme::traceH2, "H2");
-    if (hasSnapshotA_ && showSnapshotA_) drawLegendDot(Theme::traceSnapshotA, "Snap A");
-    if (hasSnapshotB_ && showSnapshotB_) drawLegendDot(Theme::traceSnapshotB, "Snap B");
+    drawLegendDot(Theme::traceMagnitude, "H1 (Meas)", 54);
+    if (coherenceThreshold_ > 0.005f) {
+        drawLegendDot(Theme::textMuted,
+                      "Blank <" + juce::String(static_cast<int>(std::round(coherenceThreshold_ * 100.0f))) + "%",
+                      66);
+    }
+    if (overlayCoherence) drawLegendDot(Theme::traceCoherence, "Coherence", 58);
+    if (showH2_) drawLegendDot(Theme::traceH2, "H2", 24);
+    if (hasSnapshotA_ && showSnapshotA_) drawLegendDot(Theme::traceSnapshotA, "Snap A", 44);
+    if (hasSnapshotB_ && showSnapshotB_) drawLegendDot(Theme::traceSnapshotB, "Snap B", 44);
 
     auto buildMagPath = [&](juce::Path& p, const dsp::TransferFunctionFrame& f, const std::vector<double>& dbValues) {
         p.clear();
@@ -227,6 +368,28 @@ void TransferPlotComponent::drawMagnitudePanel(juce::Graphics& g, juce::Rectangl
     g.saveState();
     g.reduceClipRegion(area.toNearestInt());
 
+    // Optional overlaid Coherence trace inside Magnitude panel
+    if (overlayCoherence && hasData_) {
+        scratchPathMain_.clear();
+        const std::size_t maxK = std::min({frame_.numBins, frame_.frequenciesHz.size(), frame_.coherence.size()});
+        bool started = false;
+        for (std::size_t k = 1; k < maxK; ++k) {
+            const double freq = frame_.frequenciesHz[k];
+            if (freq < kMinFreqHz || freq > kMaxFreqHz) continue;
+            const float x = freqToX(freq, area.getX(), area.getWidth());
+            const float coh = std::clamp(static_cast<float>(frame_.coherence[k]), 0.0f, 1.0f);
+            const float y = area.getY() + (1.0f - coh) * area.getHeight();
+            if (!started) {
+                scratchPathMain_.startNewSubPath(x, y);
+                started = true;
+            } else {
+                scratchPathMain_.lineTo(x, y);
+            }
+        }
+        g.setColour(Theme::traceCoherence.withAlpha(0.65f));
+        g.strokePath(scratchPathMain_, juce::PathStrokeType(1.25f));
+    }
+
     if (hasSnapshotA_ && showSnapshotA_) {
         buildMagPath(scratchPathSnapA_, snapshotA_, snapshotA_.magnitudeDb);
         g.setColour(Theme::traceSnapshotA.withAlpha(0.55f));
@@ -243,9 +406,8 @@ void TransferPlotComponent::drawMagnitudePanel(juce::Graphics& g, juce::Rectangl
             g.setColour(Theme::traceH2.withAlpha(0.80f));
             g.strokePath(scratchPathH2_, juce::PathStrokeType(1.25f));
         }
-        buildMagPath(scratchPathMain_, frame_, frame_.magnitudeDb);
-        g.setColour(Theme::traceMagnitude);
-        g.strokePath(scratchPathMain_, juce::PathStrokeType(1.85f));
+        drawCoherenceWeightedTrace(
+            g, area, frame_, frame_.magnitudeDb, minDb, maxDb, Theme::traceMagnitude, 1.9f, false);
     }
 
     g.restoreState();
@@ -254,19 +416,24 @@ void TransferPlotComponent::drawMagnitudePanel(juce::Graphics& g, juce::Rectangl
     g.drawRoundedRectangle(area, 6.0f, 1.0f);
 }
 
-void TransferPlotComponent::drawPhasePanel(juce::Graphics& g, juce::Rectangle<float> area) const {
+void TransferPlotComponent::drawPhasePanel(juce::Graphics& g,
+                                           juce::Rectangle<float> area,
+                                           bool drawFreqAxisLabels) const {
     g.setColour(Theme::panelBg);
     g.fillRoundedRectangle(area, 6.0f);
-    drawFrequencyGrid(g, area, false);
+    drawFrequencyGrid(g, area, drawFreqAxisLabels);
 
     float minDeg = -180.0f;
     float maxDeg = 180.0f;
 
     if (unwrapPhase_ && hasData_) {
         double pMin = 0.0, pMax = 0.0;
-        for (std::size_t k = 1; k < frame_.numBins; ++k) {
+        const std::size_t maxK = std::min({frame_.numBins, frame_.frequenciesHz.size(), frame_.phaseUnwrappedDeg.size()});
+        for (std::size_t k = 1; k < maxK; ++k) {
             const double f = frame_.frequenciesHz[k];
             if (f < kMinFreqHz || f > kMaxFreqHz) continue;
+            // Ignore blanked low-coherence bins when auto-ranging unwrapped phase so noise spikes don't crush scale
+            if (k < frame_.coherence.size() && frame_.coherence[k] < coherenceThreshold_) continue;
             pMin = std::min(pMin, frame_.phaseUnwrappedDeg[k]);
             pMax = std::max(pMax, frame_.phaseUnwrappedDeg[k]);
         }
@@ -282,7 +449,6 @@ void TransferPlotComponent::drawPhasePanel(juce::Graphics& g, juce::Rectangle<fl
         g.setColour(std::abs(deg) < 0.5f ? Theme::zeroLine : Theme::gridMajor);
         g.drawHorizontalLine(static_cast<int>(y), area.getX(), area.getRight());
 
-        // Inset top and bottom labels so they stay strictly within phase panel
         float labelY = y - 7.0f;
         if (step == 0) labelY = area.getY() + 2.0f;
         else if (step == 4) labelY = area.getBottom() - 14.0f;
@@ -347,9 +513,9 @@ void TransferPlotComponent::drawPhasePanel(juce::Graphics& g, juce::Rectangle<fl
         g.strokePath(scratchPathSnapB_, juce::PathStrokeType(1.2f));
     }
     if (hasData_) {
-        buildPhasePath(scratchPathMain_, frame_);
-        g.setColour(Theme::tracePhase);
-        g.strokePath(scratchPathMain_, juce::PathStrokeType(1.6f));
+        const auto& phaseVec = unwrapPhase_ ? frame_.phaseUnwrappedDeg : frame_.phaseWrappedDeg;
+        drawCoherenceWeightedTrace(
+            g, area, frame_, phaseVec, minDeg, maxDeg, Theme::tracePhase, 1.65f, !unwrapPhase_);
     }
 
     g.restoreState();
@@ -377,6 +543,13 @@ void TransferPlotComponent::drawCoherencePanel(juce::Graphics& g, juce::Rectangl
         g.drawText(juce::String(c, 2),
                    2, static_cast<int>(labelY), static_cast<int>(kLeftMargin - 8.0f), 14,
                    juce::Justification::centredRight, false);
+    }
+
+    // Visual Smaart coherence blanking threshold line inside Coherence panel
+    if (coherenceThreshold_ > 0.005f) {
+        const float thrY = area.getY() + (1.0f - coherenceThreshold_) * area.getHeight();
+        g.setColour(Theme::traceH2.withAlpha(0.55f));
+        g.drawHorizontalLine(static_cast<int>(thrY), area.getX(), area.getRight());
     }
 
     // Top-left pill badge
@@ -465,7 +638,6 @@ void TransferPlotComponent::drawCursorReadout(juce::Graphics& g, juce::Rectangle
     if (!mouseInside_) return;
     if (mousePos_.x < fullPlotArea.getX() || mousePos_.x > fullPlotArea.getRight()) return;
 
-    // Subtle crosshair hairline
     g.setColour(Theme::textSecondary.withAlpha(0.40f));
     g.drawVerticalLine(static_cast<int>(mousePos_.x), fullPlotArea.getY(), fullPlotArea.getBottom());
 
@@ -481,7 +653,7 @@ void TransferPlotComponent::drawCursorReadout(juce::Graphics& g, juce::Rectangle
     juce::String text = juce::String(freq, freq >= 1000.0 ? 0 : 1) + " Hz   |   "
         + juce::String(mag, 2) + " dB   |   "
         + juce::String(ph, 1) + " deg   |   Coh: "
-        + juce::String(coh, 3);
+        + juce::String(coh * 100.0, 0) + "%";
 
     if (hasPinnedCursor_) {
         const std::size_t pinBin = freqToBin(frame_, pinnedFreqHz_);
@@ -521,21 +693,38 @@ void TransferPlotComponent::paint(juce::Graphics& g) {
     const float totalHeight = std::max(60.0f, bounds.getHeight() - 26.0f);
 
     constexpr float gap = 14.0f;
-    const float usableH = totalHeight - 2.0f * gap;
-    const float magH = usableH * 0.46f;
-    const float phaseH = usableH * 0.30f;
-    const float cohH = usableH * 0.24f;
 
-    const juce::Rectangle<float> magArea(plotLeft, 4.0f, plotWidth, magH);
-    const juce::Rectangle<float> phaseArea(plotLeft, magArea.getBottom() + gap, plotWidth, phaseH);
-    const juce::Rectangle<float> cohArea(plotLeft, phaseArea.getBottom() + gap, plotWidth, cohH);
+    if (coherenceMode_ == CoherenceViewMode::Split) {
+        const float usableH = totalHeight - 2.0f * gap;
+        const float magH = usableH * 0.46f;
+        const float phaseH = usableH * 0.30f;
+        const float cohH = usableH * 0.24f;
 
-    drawMagnitudePanel(g, magArea);
-    drawPhasePanel(g, phaseArea);
-    drawCoherencePanel(g, cohArea);
+        const juce::Rectangle<float> magArea(plotLeft, 4.0f, plotWidth, magH);
+        const juce::Rectangle<float> phaseArea(plotLeft, magArea.getBottom() + gap, plotWidth, phaseH);
+        const juce::Rectangle<float> cohArea(plotLeft, phaseArea.getBottom() + gap, plotWidth, cohH);
 
-    const juce::Rectangle<float> fullPlotArea(plotLeft, magArea.getY(), plotWidth, cohArea.getBottom() - magArea.getY());
-    drawCursorReadout(g, fullPlotArea);
+        drawMagnitudePanel(g, magArea, false);
+        drawPhasePanel(g, phaseArea, false);
+        drawCoherencePanel(g, cohArea);
+
+        const juce::Rectangle<float> fullPlotArea(plotLeft, magArea.getY(), plotWidth, cohArea.getBottom() - magArea.getY());
+        drawCursorReadout(g, fullPlotArea);
+    } else {
+        // In-Line or Overlay mode: 2 maximized panels (Magnitude 60% + Phase 40%)
+        const float usableH = totalHeight - gap;
+        const float magH = usableH * 0.60f;
+        const float phaseH = usableH * 0.40f;
+
+        const juce::Rectangle<float> magArea(plotLeft, 4.0f, plotWidth, magH);
+        const juce::Rectangle<float> phaseArea(plotLeft, magArea.getBottom() + gap, plotWidth, phaseH);
+
+        drawMagnitudePanel(g, magArea, coherenceMode_ == CoherenceViewMode::Overlay);
+        drawPhasePanel(g, phaseArea, true);
+
+        const juce::Rectangle<float> fullPlotArea(plotLeft, magArea.getY(), plotWidth, phaseArea.getBottom() - magArea.getY());
+        drawCursorReadout(g, fullPlotArea);
+    }
 }
 
 } // namespace ui

@@ -66,12 +66,15 @@ private:
     juce::TextButton advancedToggleBtn_{"Advanced"};
     juce::TextButton helpBtn_{"?"};
 
-    // --- ROW 2: Primary Measurement Bar (Routing, Smoothing, Channel, Snapshots) ---
+    // --- ROW 2: Primary Measurement Bar (Routing, Smoothing, Coherence, Channel, Snapshots) ---
     juce::ComboBox routingBox_;
     juce::ComboBox tapChannelBox_;
     juce::TextButton swapButton_{"Swap"};
     juce::ComboBox smoothingBox_;
     juce::ComboBox channelBox_;
+    juce::ComboBox cohModeBox_;
+    juce::Slider cohThreshSlider_;
+    juce::Label cohThreshLabel_{{}, "Blank:"};
     juce::TextButton storeAButton_{"Save A"};
     juce::ToggleButton showAButton_{"A"};
     juce::TextButton storeBButton_{"Save B"};
@@ -109,6 +112,8 @@ private:
     std::unique_ptr<ButtonAttachment> swapAtt_;
     std::unique_ptr<ComboAttachment> smoothingAtt_;
     std::unique_ptr<ComboAttachment> channelAtt_;
+    std::unique_ptr<ComboAttachment> cohModeAtt_;
+    std::unique_ptr<SliderAttachment> cohThreshAtt_;
 
     std::unique_ptr<ComboAttachment> fftAtt_;
     std::unique_ptr<ComboAttachment> windowAtt_;

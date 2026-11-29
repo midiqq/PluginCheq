@@ -60,8 +60,8 @@ PluginEditor::PluginEditor(plugin::DSPAnalysisProcessor& processor)
     };
 
     setResizable(true, true);
-    setResizeLimits(1100, 620, 2400, 1600);
-    setSize(1160, 740);
+    setResizeLimits(1240, 620, 2400, 1600);
+    setSize(1240, 750);
 
     startTimerHz(30);
 }
@@ -81,13 +81,17 @@ void PluginEditor::timerCallback() {
     auto* pUnwrap = processor_.apvts().getRawParameterValue(plugin::ParamID::unwrapPhase);
     auto* pShowH2 = processor_.apvts().getRawParameterValue(plugin::ParamID::showH2);
     auto* pMagRange = processor_.apvts().getRawParameterValue(plugin::ParamID::magRangeDb);
+    auto* pCohMode = processor_.apvts().getRawParameterValue(plugin::ParamID::coherenceMode);
+    auto* pCohThr = processor_.apvts().getRawParameterValue(plugin::ParamID::coherenceThreshold);
 
     const bool unwrap = (pUnwrap != nullptr) && (pUnwrap->load() >= 0.5f);
     const bool showH2 = (pShowH2 != nullptr) && (pShowH2->load() >= 0.5f);
     const float magRange = plugin::magRangeFromIndex(
         (pMagRange != nullptr) ? static_cast<int>(pMagRange->load()) : 1);
+    const int cohMode = (pCohMode != nullptr) ? static_cast<int>(pCohMode->load()) : 0;
+    const float cohThr = (pCohThr != nullptr) ? pCohThr->load() : 0.40f;
 
-    plot_.setDisplayOptions(unwrap, showH2, magRange);
+    plot_.setDisplayOptions(unwrap, showH2, magRange, cohMode, cohThr);
 
     controlBar_.updateStatus(
         processor_.getRefPeakLinear(),

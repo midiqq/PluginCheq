@@ -27,6 +27,9 @@ if ($TagFilter -ne "") {
 } else {
     & $TestExe
 }
+if ($LASTEXITCODE -ne 0) {
+    throw "Fallo en dsp_tests (exit code $LASTEXITCODE)."
+}
 
 $PluginTestExe = "$RepoRoot\build-vst3\Release\plugin_tests.exe"
 if (Test-Path $PluginTestExe) {
@@ -35,5 +38,8 @@ if (Test-Path $PluginTestExe) {
         & $PluginTestExe "$TagFilter"
     } else {
         & $PluginTestExe
+    }
+    if ($LASTEXITCODE -ne 0) {
+        throw "Fallo en plugin_tests (exit code $LASTEXITCODE)."
     }
 }

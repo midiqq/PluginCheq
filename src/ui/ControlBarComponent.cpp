@@ -69,22 +69,49 @@ ControlBarComponent::ControlBarComponent(plugin::DSPAnalysisProcessor& processor
         if (onOpenHelp) onOpenHelp();
     };
 
+    auto makeComboAtt = [&](const char* paramId, juce::ComboBox& box) -> std::unique_ptr<ComboAttachment> {
+        return (apvts.getParameter(paramId) != nullptr)
+            ? std::make_unique<ComboAttachment>(apvts, paramId, box)
+            : nullptr;
+    };
+    auto makeButtonAtt = [&](const char* paramId, juce::Button& btn) -> std::unique_ptr<ButtonAttachment> {
+        return (apvts.getParameter(paramId) != nullptr)
+            ? std::make_unique<ButtonAttachment>(apvts, paramId, btn)
+            : nullptr;
+    };
+    auto makeSliderAtt = [&](const char* paramId, juce::Slider& sld) -> std::unique_ptr<SliderAttachment> {
+        return (apvts.getParameter(paramId) != nullptr)
+            ? std::make_unique<SliderAttachment>(apvts, paramId, sld)
+            : nullptr;
+    };
+
     // --- ROW 2: Primary Measurement Controls ---
     initCombo(routingBox_, plugin::ParamID::routingMode, true);
-    routingAtt_ = std::make_unique<ComboAttachment>(apvts, plugin::ParamID::routingMode, routingBox_);
+    routingAtt_ = makeComboAtt(plugin::ParamID::routingMode, routingBox_);
 
     initCombo(tapChannelBox_, plugin::ParamID::tapChannel, true);
-    tapChannelAtt_ = std::make_unique<ComboAttachment>(apvts, plugin::ParamID::tapChannel, tapChannelBox_);
+    tapChannelAtt_ = makeComboAtt(plugin::ParamID::tapChannel, tapChannelBox_);
 
     addAndMakeVisible(swapButton_);
     swapButton_.setClickingTogglesState(true);
-    swapAtt_ = std::make_unique<ButtonAttachment>(apvts, plugin::ParamID::swapRefMeas, swapButton_);
+    swapAtt_ = makeButtonAtt(plugin::ParamID::swapRefMeas, swapButton_);
 
     initCombo(smoothingBox_, plugin::ParamID::smoothingMode, true);
-    smoothingAtt_ = std::make_unique<ComboAttachment>(apvts, plugin::ParamID::smoothingMode, smoothingBox_);
+    smoothingAtt_ = makeComboAtt(plugin::ParamID::smoothingMode, smoothingBox_);
 
     initCombo(channelBox_, plugin::ParamID::channelMode, true);
-    channelAtt_ = std::make_unique<ComboAttachment>(apvts, plugin::ParamID::channelMode, channelBox_);
+    channelAtt_ = makeComboAtt(plugin::ParamID::channelMode, channelBox_);
+
+    initCombo(cohModeBox_, plugin::ParamID::coherenceMode, true);
+    cohModeAtt_ = makeComboAtt(plugin::ParamID::coherenceMode, cohModeBox_);
+
+    cohThreshSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
+    cohThreshSlider_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 36, 18);
+    addAndMakeVisible(cohThreshSlider_);
+    addAndMakeVisible(cohThreshLabel_);
+    cohThreshLabel_.setColour(juce::Label::textColourId, Theme::textSecondary);
+    cohThreshLabel_.setFont(juce::FontOptions(11.0f, juce::Font::plain));
+    cohThreshAtt_ = makeSliderAtt(plugin::ParamID::coherenceThreshold, cohThreshSlider_);
 
     addAndMakeVisible(storeAButton_);
     storeAButton_.onClick = [this] {
@@ -349,23 +376,28 @@ void ControlBarComponent::resized() {
 
     // --- ROW 2: Primary Measurement Bar ---
     auto row2 = topArea.removeFromTop(26);
-    routingBox_.setBounds(row2.removeFromLeft(152));
-    row2.removeFromLeft(6);
-    tapChannelBox_.setBounds(row2.removeFromLeft(64));
-    row2.removeFromLeft(6);
-    swapButton_.setBounds(row2.removeFromLeft(58));
-    row2.removeFromLeft(10);
-    smoothingBox_.setBounds(row2.removeFromLeft(104));
-    row2.removeFromLeft(6);
-    channelBox_.setBounds(row2.removeFromLeft(86));
-    row2.removeFromLeft(12);
-    storeAButton_.setBounds(row2.removeFromLeft(52));
+    routingBox_.setBounds(row2.removeFromLeft(146));
+    row2.removeFromLeft(5);
+    tapChannelBox_.setBounds(row2.removeFromLeft(58));
+    row2.removeFromLeft(5);
+    swapButton_.setBounds(row2.removeFromLeft(52));
+    row2.removeFromLeft(8);
+    smoothingBox_.setBounds(row2.removeFromLeft(96));
+    row2.removeFromLeft(5);
+    channelBox_.setBounds(row2.removeFromLeft(80));
+    row2.removeFromLeft(8);
+    cohModeBox_.setBounds(row2.removeFromLeft(102));
+    row2.removeFromLeft(4);
+    cohThreshLabel_.setBounds(row2.removeFromLeft(36));
+    cohThreshSlider_.setBounds(row2.removeFromLeft(82));
+    row2.removeFromLeft(8);
+    storeAButton_.setBounds(row2.removeFromLeft(48));
     row2.removeFromLeft(3);
-    showAButton_.setBounds(row2.removeFromLeft(26));
-    row2.removeFromLeft(6);
-    storeBButton_.setBounds(row2.removeFromLeft(52));
+    showAButton_.setBounds(row2.removeFromLeft(24));
+    row2.removeFromLeft(4);
+    storeBButton_.setBounds(row2.removeFromLeft(48));
     row2.removeFromLeft(3);
-    showBButton_.setBounds(row2.removeFromLeft(26));
+    showBButton_.setBounds(row2.removeFromLeft(24));
 
     // --- ADVANCED SETTINGS DRAWER (Full Width below Y=76 so headings & controls never collide) ---
     if (isAdvancedOpen_) {

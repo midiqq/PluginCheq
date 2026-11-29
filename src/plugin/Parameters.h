@@ -17,10 +17,12 @@ inline constexpr const char* averagingAlpha   = "averagingAlpha";
 inline constexpr const char* linearAvgCount   = "linearAvgCount";
 inline constexpr const char* unwrapPhase      = "unwrapPhase";
 inline constexpr const char* showH2           = "showH2";
-inline constexpr const char* magRangeDb       = "magRangeDb";
-inline constexpr const char* smoothingMode    = "smoothingMode";
-inline constexpr const char* delayCompEnabled = "delayCompEnabled";
-inline constexpr const char* delayCompMs      = "delayCompMs";
+inline constexpr const char* magRangeDb         = "magRangeDb";
+inline constexpr const char* smoothingMode      = "smoothingMode";
+inline constexpr const char* coherenceMode      = "coherenceMode";
+inline constexpr const char* coherenceThreshold = "coherenceThreshold";
+inline constexpr const char* delayCompEnabled   = "delayCompEnabled";
+inline constexpr const char* delayCompMs        = "delayCompMs";
 } // namespace ParamID
 
 inline std::size_t fftSizeFromIndex(int idx) noexcept {
@@ -121,6 +123,20 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
         "Smoothing",
         juce::StringArray{"Smooth: Off", "1/24 Oct", "1/12 Oct", "1/6 Oct", "1/3 Oct", "1/1 Oct"},
         0));
+
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID{ParamID::coherenceMode, 1},
+        "Coherence View",
+        juce::StringArray{"Coh: Split", "Coh: In-Line", "Coh: Overlay"},
+        0));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID{ParamID::coherenceThreshold, 1},
+        "Coh Blank (%)",
+        juce::NormalisableRange<float>(0.0f, 0.90f, 0.01f),
+        0.40f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(
+            [](float value, int) { return juce::String(static_cast<int>(std::round(value * 100.0f))) + "%"; })));
 
     params.push_back(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID{ParamID::delayCompEnabled, 1},
