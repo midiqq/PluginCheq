@@ -18,6 +18,26 @@ if (-not (Test-Path "$RepoRoot\build-vst3\CMakeCache.txt")) {
 }
 
 Write-Host "==> [PluginCheq Build] Compilando VST3 y Tests..." -ForegroundColor Cyan
+
+# Ensure all project .cpp translation units recompile whenever any project .h is newer than existing .obj files
+$LatestHeader = Get-ChildItem -Path "$RepoRoot\src", "$RepoRoot\tests" -Recurse -Filter "*.h" |
+    Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+$ObjDirs = @(
+    "$RepoRoot\build-vst3\dsp_core.dir\$Config",
+    "$RepoRoot\build-vst3\PluginCheq.dir\$Config",
+    "$RepoRoot\build-vst3\dsp_tests.dir\$Config",
+    "$RepoRoot\build-vst3\plugin_tests.dir\$Config"
+) | Where-Object { Test-Path $_ }
+if ($LatestHeader -and $ObjDirs.Count -gt 0) {
+    $OldestObj = Get-ChildItem -Path $ObjDirs -Filter "*.obj" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTimeUtc | Select-Object -First 1
+    if ($OldestObj -and $LatestHeader.LastWriteTimeUtc -gt $OldestObj.LastWriteTimeUtc) {
+        $Now = Get-Date
+        Get-ChildItem -Path "$RepoRoot\src", "$RepoRoot\tests" -Recurse -Filter "*.cpp" |
+            ForEach-Object { $_.LastWriteTime = $Now }
+    }
+}
+
 if ($Jobs -gt 1) {
     cmake --build build-vst3 --config $Config -j $Jobs
 } else {

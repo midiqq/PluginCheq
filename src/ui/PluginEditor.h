@@ -21,6 +21,14 @@ public:
     void paint(juce::Graphics& g) override;
     void resized() override;
     void tickForTesting() { timerCallback(); }
+    void setViewForTesting(int viewIndex, int dynSubMode = 0) {
+        currentView_ = viewIndex;
+        plot_.setVisible(currentView_ == 0);
+        dynamicsPlot_.setVisible(currentView_ == 1);
+        harmonicPlot_.setVisible(currentView_ == 2);
+        dynamicsPlot_.setSubModeForTesting(dynSubMode);
+        resized();
+    }
 
 private:
     void timerCallback() override;

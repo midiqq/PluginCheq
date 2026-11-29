@@ -26,6 +26,7 @@ public:
     void prepare(double sampleRate, std::size_t maxBlockSize);
     void requestConfigUpdate(const dsp::TransferFunctionConfig& newConfig);
     void requestResetAveraging();
+    void requestRetriggerDynamics();
 
     /**
      * Real-time safe push from audio thread.
@@ -61,6 +62,7 @@ private:
     dsp::TransferFunctionConfig pendingConfig_{};
     std::atomic<bool> configDirty_{false};
     std::atomic<bool> resetRequested_{false};
+    std::atomic<bool> retriggerDynamicsRequested_{false};
     std::atomic<bool> buffersResetRequested_{false};
 
     juce::WaitableEvent dataReadyEvent_;

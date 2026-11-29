@@ -15,6 +15,10 @@ PluginEditor::PluginEditor(plugin::DSPAnalysisProcessor& processor)
     addChildComponent(harmonicPlot_);
     addChildComponent(helpOverlay_);
 
+    dynamicsPlot_.onRetriggerClicked = [this] {
+        processor_.worker().requestRetriggerDynamics();
+    };
+
     controlBar_.onViewChanged = [this](int viewIndex) {
         currentView_ = viewIndex;
         plot_.setVisible(currentView_ == 0);

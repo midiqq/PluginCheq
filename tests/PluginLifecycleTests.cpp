@@ -97,6 +97,13 @@ TEST_CASE("PluginLifecycle: Editor paint & hover before prepareToPlay, Ableton 4
             pThr->setValueNotifyingHost(pThr->convertTo0to1(0.20f * static_cast<float>(iter % 4)));
         }
         typedEd->tickForTesting();
+        // Cycle across Linear, Dynamics (Ramp & Attack/Release), and Harmonics views
+        const int viewSel = iter % 4;
+        if (viewSel == 0) typedEd->setViewForTesting(0, 0);
+        else if (viewSel == 1) typedEd->setViewForTesting(1, 0);
+        else if (viewSel == 2) typedEd->setViewForTesting(1, 1);
+        else typedEd->setViewForTesting(2, 0);
+
         if (iter == 10) {
             editor->setSize(1280, 800);
         }

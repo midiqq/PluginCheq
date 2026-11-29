@@ -66,6 +66,11 @@ void AnalysisWorker::requestResetAveraging() {
     dataReadyEvent_.signal();
 }
 
+void AnalysisWorker::requestRetriggerDynamics() {
+    retriggerDynamicsRequested_.store(true, std::memory_order_release);
+    dataReadyEvent_.signal();
+}
+
 void AnalysisWorker::pushAudioBlock(const double* refSamples,
                                     const double* measSamples,
                                     std::size_t numSamples) noexcept {
@@ -131,6 +136,10 @@ void AnalysisWorker::applyPendingConfig() {
         engine_.resetAveraging();
         dynamicsEngine_.reset();
     }
+
+    if (retriggerDynamicsRequested_.exchange(false, std::memory_order_acq_rel)) {
+        dynamicsEngine_.armRetrigger();
+    }
 }
 
 void AnalysisWorker::run() {
@@ -175,7 +184,7 @@ void AnalysisWorker::run() {
 
             auto& writeFrame = tripleBuffer_.getWriteBuffer();
             engine_.processFrame(refSlideBuf_.data(), measSlideBuf_.data(), writeFrame);
-            dynamicsEngine_.processBlock(refSlideBuf_.data(), measSlideBuf_.data(), fftSize, writeFrame.dynamicsFrame);
+            dynamicsEngine_.processBlock(hopScratchRef_.data(), hopScratchMeas_.data(), hop, writeFrame.dynamicsFrame);
             harmonicEngine_.processBlock(measSlideBuf_.data(), fftSize, writeFrame.harmonicFrame);
             tripleBuffer_.publish();
         }
