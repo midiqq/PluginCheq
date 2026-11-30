@@ -286,7 +286,7 @@ void TransferPlotComponent::drawMagnitudePanel(juce::Graphics& g,
             if (std::abs(db - maxDb) < 0.1f) labelY = area.getY() + 2.0f;
 
             g.setColour(std::abs(db) < 0.01f ? Theme::textPrimary : Theme::textSecondary);
-            g.drawText(juce::String(db, 0) + " dB",
+            g.drawText(juce::String(juce::roundToInt(db)) + " dB",
                        2, static_cast<int>(labelY), static_cast<int>(kLeftMargin - 8.0f), 14,
                        juce::Justification::centredRight, false);
         }
@@ -650,10 +650,13 @@ void TransferPlotComponent::drawCursorReadout(juce::Graphics& g, juce::Rectangle
     const double ph = phaseVec[bin];
     const double coh = frame_.coherence[bin];
 
-    juce::String text = juce::String(freq, freq >= 1000.0 ? 0 : 1) + " Hz   |   "
+    const juce::String freqStr = (freq >= 1000.0)
+        ? juce::String(juce::roundToInt(freq))
+        : juce::String(freq, 1);
+    juce::String text = freqStr + " Hz   |   "
         + juce::String(mag, 2) + " dB   |   "
         + juce::String(ph, 1) + " deg   |   Coh: "
-        + juce::String(coh * 100.0, 0) + "%";
+        + juce::String(juce::roundToInt(coh * 100.0)) + "%";
 
     if (hasPinnedCursor_) {
         const std::size_t pinBin = freqToBin(frame_, pinnedFreqHz_);

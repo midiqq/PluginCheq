@@ -55,10 +55,24 @@ public:
 
 private:
     void parameterChanged(const juce::String& parameterID, float newValue) override;
-    void syncWorkerConfig();
+    void syncWorkerConfig() noexcept;
 
     juce::AudioProcessorValueTreeState apvts_;
     AnalysisWorker worker_;
+
+    // Cached lock-free atomic parameter pointers (zero string/map lookups in processBlock / parameterChanged)
+    std::atomic<float>* routingModeParam_      = nullptr;
+    std::atomic<float>* tapChannelParam_       = nullptr;
+    std::atomic<float>* swapRefMeasParam_      = nullptr;
+    std::atomic<float>* channelModeParam_      = nullptr;
+    std::atomic<float>* fftSizeIndexParam_     = nullptr;
+    std::atomic<float>* windowTypeParam_       = nullptr;
+    std::atomic<float>* averagingModeParam_    = nullptr;
+    std::atomic<float>* averagingAlphaParam_   = nullptr;
+    std::atomic<float>* linearAvgCountParam_   = nullptr;
+    std::atomic<float>* smoothingModeParam_    = nullptr;
+    std::atomic<float>* delayCompEnabledParam_ = nullptr;
+    std::atomic<float>* delayCompMsParam_      = nullptr;
 
     // Pre-allocated scratch buffers for audio callback (zero allocs in processBlock)
     std::vector<double> scratchMain_;

@@ -1,74 +1,85 @@
 #include "AnalysisWorker.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstring>
+#include <thread>
 
 namespace plugin {
 
 AnalysisWorker::AnalysisWorker()
     : juce::Thread("DSPAnalysisWorker") {
     dsp::TransferFunctionConfig initial;
+    storePendingConfigFields(initial);
     engine_.configure(initial);
     dynamicsEngine_.prepare(initial.sampleRate);
+    dynamicsEngine_.setHoldTrigger(holdDynamics_.load(std::memory_order_relaxed));
     harmonicEngine_.prepare(initial.fftSize, initial.sampleRate);
-    pendingConfig_ = initial;
 
+    const std::size_t hop = std::max<std::size_t>(1, engine_.hopSize());
     refSlideBuf_.assign(initial.fftSize, 0.0);
     measSlideBuf_.assign(initial.fftSize, 0.0);
-    hopScratchRef_.assign(engine_.hopSize(), 0.0);
-    hopScratchMeas_.assign(engine_.hopSize(), 0.0);
+    hopScratchRef_.assign(hop, 0.0);
+    hopScratchMeas_.assign(hop, 0.0);
 }
 
 AnalysisWorker::~AnalysisWorker() {
+    running_.store(false, std::memory_order_release);
     signalThreadShouldExit();
-    dataReadyEvent_.signal();
     stopThread(2000);
 }
 
+void AnalysisWorker::storePendingConfigFields(const dsp::TransferFunctionConfig& cfg) noexcept {
+    pendingSampleRate_.store(cfg.sampleRate, std::memory_order_relaxed);
+    pendingFftSize_.store(cfg.fftSize, std::memory_order_relaxed);
+    pendingWindowType_.store(static_cast<int>(cfg.windowType), std::memory_order_relaxed);
+    pendingAveragingMode_.store(static_cast<int>(cfg.averagingMode), std::memory_order_relaxed);
+    pendingExponentialAlpha_.store(cfg.exponentialAlpha, std::memory_order_relaxed);
+    pendingLinearAverageCount_.store(cfg.linearAverageCount, std::memory_order_relaxed);
+    pendingHopFraction_.store(cfg.hopFraction, std::memory_order_relaxed);
+    pendingSmoothingMode_.store(static_cast<int>(cfg.smoothingMode), std::memory_order_relaxed);
+    pendingDelayCompSamples_.store(cfg.delayCompensationSamples, std::memory_order_relaxed);
+}
+
 void AnalysisWorker::prepare(double sampleRate, std::size_t maxBlockSize) {
-    const double safeSampleRate = (sampleRate > 1000.0) ? sampleRate : 48000.0;
+    const double safeSampleRate = (std::isfinite(sampleRate) && sampleRate > 1000.0) ? sampleRate : 48000.0;
     const std::size_t minCap = std::max<std::size_t>(262144, maxBlockSize * 16);
     if (refRing_.capacity() < minCap) {
         if (isThreadRunning()) {
+            running_.store(false, std::memory_order_release);
             signalThreadShouldExit();
-            dataReadyEvent_.signal();
             stopThread(2000);
         }
         refRing_.resize(minCap);
         measRing_.resize(minCap);
     }
 
-    {
-        const juce::SpinLock::ScopedLockType sl(configLock_);
-        pendingConfig_.sampleRate = safeSampleRate;
-        configDirty_.store(true, std::memory_order_release);
-    }
-
+    pendingSampleRate_.store(safeSampleRate, std::memory_order_relaxed);
+    configDirty_.store(true, std::memory_order_release);
     buffersResetRequested_.store(true, std::memory_order_release);
 
     if (!isThreadRunning()) {
+        running_.store(true, std::memory_order_release);
         startThread(juce::Thread::Priority::normal);
     }
-    dataReadyEvent_.signal();
 }
 
-void AnalysisWorker::requestConfigUpdate(const dsp::TransferFunctionConfig& newConfig) {
-    {
-        const juce::SpinLock::ScopedLockType sl(configLock_);
-        pendingConfig_ = newConfig;
-        configDirty_.store(true, std::memory_order_release);
-    }
-    dataReadyEvent_.signal();
+void AnalysisWorker::requestConfigUpdate(const dsp::TransferFunctionConfig& newConfig) noexcept {
+    storePendingConfigFields(newConfig);
+    configDirty_.store(true, std::memory_order_release);
 }
 
-void AnalysisWorker::requestResetAveraging() {
+void AnalysisWorker::requestResetAveraging() noexcept {
     resetRequested_.store(true, std::memory_order_release);
-    dataReadyEvent_.signal();
 }
 
-void AnalysisWorker::requestRetriggerDynamics() {
+void AnalysisWorker::requestRetriggerDynamics() noexcept {
     retriggerDynamicsRequested_.store(true, std::memory_order_release);
-    dataReadyEvent_.signal();
+}
+
+void AnalysisWorker::setHoldDynamics(bool hold) noexcept {
+    holdDynamics_.store(hold, std::memory_order_relaxed);
 }
 
 void AnalysisWorker::pushAudioBlock(const double* refSamples,
@@ -85,7 +96,6 @@ void AnalysisWorker::pushAudioBlock(const double* refSamples,
     if (canWrite > 0) {
         refRing_.push(refSamples, canWrite);
         measRing_.push(measSamples, canWrite);
-        dataReadyEvent_.signal();
     }
 }
 
@@ -108,10 +118,15 @@ void AnalysisWorker::applyPendingConfig() {
 
     if (configDirty_.exchange(false, std::memory_order_acq_rel)) {
         dsp::TransferFunctionConfig cfg;
-        {
-            const juce::SpinLock::ScopedLockType sl(configLock_);
-            cfg = pendingConfig_;
-        }
+        cfg.sampleRate = pendingSampleRate_.load(std::memory_order_relaxed);
+        cfg.fftSize = pendingFftSize_.load(std::memory_order_relaxed);
+        cfg.windowType = static_cast<dsp::WindowType>(pendingWindowType_.load(std::memory_order_relaxed));
+        cfg.averagingMode = static_cast<dsp::AveragingMode>(pendingAveragingMode_.load(std::memory_order_relaxed));
+        cfg.exponentialAlpha = pendingExponentialAlpha_.load(std::memory_order_relaxed);
+        cfg.linearAverageCount = pendingLinearAverageCount_.load(std::memory_order_relaxed);
+        cfg.hopFraction = pendingHopFraction_.load(std::memory_order_relaxed);
+        cfg.smoothingMode = static_cast<dsp::SmoothingMode>(pendingSmoothingMode_.load(std::memory_order_relaxed));
+        cfg.delayCompensationSamples = pendingDelayCompSamples_.load(std::memory_order_relaxed);
 
         const bool fftSizeChanged = (cfg.fftSize != engine_.config().fftSize);
         const bool sampleRateChanged = (std::abs(cfg.sampleRate - engine_.config().sampleRate) > 1e-3);
@@ -119,6 +134,7 @@ void AnalysisWorker::applyPendingConfig() {
 
         if (sampleRateChanged) {
             dynamicsEngine_.prepare(cfg.sampleRate);
+            dynamicsEngine_.setHoldTrigger(holdDynamics_.load(std::memory_order_relaxed));
         }
         if (fftSizeChanged || sampleRateChanged) {
             harmonicEngine_.prepare(engine_.config().fftSize, cfg.sampleRate);
@@ -128,8 +144,9 @@ void AnalysisWorker::applyPendingConfig() {
             refSlideBuf_.assign(engine_.config().fftSize, 0.0);
             measSlideBuf_.assign(engine_.config().fftSize, 0.0);
         }
-        hopScratchRef_.assign(engine_.hopSize(), 0.0);
-        hopScratchMeas_.assign(engine_.hopSize(), 0.0);
+        const std::size_t hop = std::max<std::size_t>(1, engine_.hopSize());
+        hopScratchRef_.assign(hop, 0.0);
+        hopScratchMeas_.assign(hop, 0.0);
     }
 
     if (resetRequested_.exchange(false, std::memory_order_acq_rel)) {
@@ -143,32 +160,43 @@ void AnalysisWorker::applyPendingConfig() {
 }
 
 void AnalysisWorker::run() {
-    while (!threadShouldExit()) {
+    while (!threadShouldExit() && running_.load(std::memory_order_acquire)) {
         applyPendingConfig();
 
-        const std::size_t hop = engine_.hopSize();
+        const std::size_t hop = std::max<std::size_t>(1, engine_.hopSize());
         const std::size_t fftSize = engine_.config().fftSize;
-        const std::size_t available = std::min(refRing_.availableToRead(), measRing_.availableToRead());
 
-        if (available < hop) {
-            dataReadyEvent_.wait(20);
+        if (refRing_.availableToRead() < hop || measRing_.availableToRead() < hop) {
+            if (!threadShouldExit() && running_.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
             continue;
         }
 
-        // Process all ready hops
-        while (!threadShouldExit()) {
+        // Process all ready hops immediately without sleeping
+        while (!threadShouldExit() && running_.load(std::memory_order_acquire)) {
             if (configDirty_.load(std::memory_order_acquire) ||
-                buffersResetRequested_.load(std::memory_order_acquire)) {
+                buffersResetRequested_.load(std::memory_order_acquire) ||
+                resetRequested_.load(std::memory_order_acquire) ||
+                retriggerDynamicsRequested_.load(std::memory_order_acquire)) {
                 break;
             }
 
-            const std::size_t ready = std::min(refRing_.availableToRead(), measRing_.availableToRead());
-            if (ready < hop) {
+            if (refRing_.availableToRead() < hop || measRing_.availableToRead() < hop) {
                 break;
             }
 
             refRing_.pop(hopScratchRef_.data(), hop);
             measRing_.pop(hopScratchMeas_.data(), hop);
+
+            for (std::size_t i = 0; i < hop; ++i) {
+                if (!std::isfinite(hopScratchRef_[i])) {
+                    hopScratchRef_[i] = 0.0;
+                }
+                if (!std::isfinite(hopScratchMeas_[i])) {
+                    hopScratchMeas_[i] = 0.0;
+                }
+            }
 
             // Shift sliding window left by `hop` and append new `hop` samples
             if (hop < fftSize) {
@@ -184,6 +212,7 @@ void AnalysisWorker::run() {
 
             auto& writeFrame = tripleBuffer_.getWriteBuffer();
             engine_.processFrame(refSlideBuf_.data(), measSlideBuf_.data(), writeFrame);
+            dynamicsEngine_.setHoldTrigger(holdDynamics_.load(std::memory_order_relaxed));
             dynamicsEngine_.processBlock(hopScratchRef_.data(), hopScratchMeas_.data(), hop, writeFrame.dynamicsFrame);
             harmonicEngine_.processBlock(measSlideBuf_.data(), fftSize, writeFrame.harmonicFrame);
             tripleBuffer_.publish();

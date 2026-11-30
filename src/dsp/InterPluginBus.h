@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <cstdint>
@@ -35,18 +37,13 @@ public:
     }
 
     void registerSender(int channelId, const char* name, double sampleRate) noexcept {
+        (void)name; // Slot names remain immutable after construction to avoid audio/UI data races
         if (channelId < 0 || channelId >= static_cast<int>(kMaxChannels)) return;
         auto& slot = channels_[channelId];
-        if (name) {
-            std::size_t i = 0;
-            for (; i + 1 < sizeof(slot.name) && name[i] != '\0'; ++i) {
-                slot.name[i] = name[i];
-            }
-            slot.name[i] = '\0';
-        }
-        slot.sampleRate.store(static_cast<uint32_t>(sampleRate), std::memory_order_relaxed);
-        slot.writeIdx.store(0, std::memory_order_relaxed);
-        slot.readIdx.store(0, std::memory_order_relaxed);
+        const uint32_t sr = (std::isfinite(sampleRate) && sampleRate > 0.0 && sampleRate < 1e7)
+            ? static_cast<uint32_t>(sampleRate)
+            : 48000u;
+        slot.sampleRate.store(sr, std::memory_order_relaxed);
         slot.inUse.store(true, std::memory_order_release);
     }
 
@@ -68,11 +65,14 @@ public:
     void pushSamples(int channelId, const float* data, std::size_t numSamples) noexcept {
         if (channelId < 0 || channelId >= static_cast<int>(kMaxChannels) || !data || numSamples == 0) return;
         auto& slot = channels_[channelId];
-        if (!slot.inUse.load(std::memory_order_relaxed)) return;
+        if (!slot.inUse.load(std::memory_order_acquire)) return;
 
         const std::size_t w = slot.writeIdx.load(std::memory_order_relaxed);
         const std::size_t r = slot.readIdx.load(std::memory_order_acquire);
-        const std::size_t freeSpace = kRingCapacity - (w - r);
+        const std::size_t used = w - r;
+        if (used >= kRingCapacity) return;
+
+        const std::size_t freeSpace = kRingCapacity - used;
         const std::size_t toWrite = std::min(numSamples, freeSpace);
 
         if (toWrite == 0) return;
@@ -92,13 +92,19 @@ public:
     std::size_t pullSamples(int channelId, float* dest, std::size_t numSamples) noexcept {
         if (channelId < 0 || channelId >= static_cast<int>(kMaxChannels) || !dest || numSamples == 0) return 0;
         auto& slot = channels_[channelId];
-        if (!slot.inUse.load(std::memory_order_relaxed)) return 0;
+        if (!slot.inUse.load(std::memory_order_acquire)) return 0;
 
         const std::size_t w = slot.writeIdx.load(std::memory_order_acquire);
-        const std::size_t r = slot.readIdx.load(std::memory_order_relaxed);
-        const std::size_t available = w - r;
-        const std::size_t toRead = std::min(numSamples, available);
+        std::size_t r = slot.readIdx.load(std::memory_order_relaxed);
+        std::size_t available = w - r;
 
+        if (available > kRingCapacity) {
+            const std::size_t keep = std::min(numSamples, kRingCapacity);
+            r = w - keep;
+            available = keep;
+        }
+
+        const std::size_t toRead = std::min(numSamples, available);
         if (toRead == 0) return 0;
 
         const std::size_t startPos = r & kMask;
@@ -115,7 +121,18 @@ public:
     }
 
 private:
-    InterPluginBus() = default;
+    InterPluginBus() noexcept {
+        for (std::size_t c = 0; c < kMaxChannels; ++c) {
+            auto& n = channels_[c].name;
+            n[0] = 'B';
+            n[1] = 'u';
+            n[2] = 's';
+            n[3] = ' ';
+            n[4] = static_cast<char>('1' + c);
+            n[5] = '\0';
+        }
+    }
+
     std::array<ChannelSlot, kMaxChannels> channels_{};
 };
 

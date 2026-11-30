@@ -117,10 +117,11 @@ ControlBarComponent::ControlBarComponent(plugin::DSPAnalysisProcessor& processor
     storeAButton_.onClick = [this] {
         showAButton_.setToggleState(true, juce::dontSendNotification);
         if (onStoreSnapshotA) onStoreSnapshotA();
+        if (onShowSnapshotAChanged) onShowSnapshotAChanged(true);
     };
 
     addAndMakeVisible(showAButton_);
-    showAButton_.setToggleState(true, juce::dontSendNotification);
+    showAButton_.setToggleState(false, juce::dontSendNotification);
     showAButton_.onClick = [this] {
         if (onShowSnapshotAChanged) onShowSnapshotAChanged(showAButton_.getToggleState());
     };
@@ -129,10 +130,11 @@ ControlBarComponent::ControlBarComponent(plugin::DSPAnalysisProcessor& processor
     storeBButton_.onClick = [this] {
         showBButton_.setToggleState(true, juce::dontSendNotification);
         if (onStoreSnapshotB) onStoreSnapshotB();
+        if (onShowSnapshotBChanged) onShowSnapshotBChanged(true);
     };
 
     addAndMakeVisible(showBButton_);
-    showBButton_.setToggleState(true, juce::dontSendNotification);
+    showBButton_.setToggleState(false, juce::dontSendNotification);
     showBButton_.onClick = [this] {
         if (onShowSnapshotBChanged) onShowSnapshotBChanged(showBButton_.getToggleState());
     };
@@ -174,6 +176,11 @@ ControlBarComponent::ControlBarComponent(plugin::DSPAnalysisProcessor& processor
     delayMsLabel_.setColour(juce::Label::textColourId, Theme::textSecondary);
     delayMsLabel_.setFont(juce::FontOptions(11.0f, juce::Font::plain));
     delayMsAtt_ = std::make_unique<SliderAttachment>(apvts, plugin::ParamID::delayCompMs, delayMsSlider_);
+}
+
+void ControlBarComponent::setActiveViewTab(int viewIndex) {
+    currentView_ = std::clamp(viewIndex, 0, 2);
+    updateViewButtonStates();
 }
 
 void ControlBarComponent::updateViewButtonStates() {
@@ -262,9 +269,14 @@ void ControlBarComponent::paint(juce::Graphics& g) {
 
     // Delay status pill
     const float delayPillY = 56.0f;
-    juce::String delayStr = delayEstimate_.valid
-        ? (juce::String(delayEstimate_.delayMs, 2) + " ms (" + juce::String(delayEstimate_.delaySamples, 1) + " spl)")
-        : "Delay: --";
+    juce::String delayStr = "Delay: --";
+    if (delayEstimate_.valid) {
+        double delayMs = delayEstimate_.delayMs;
+        double delaySamples = delayEstimate_.delaySamples;
+        if (std::abs(delayMs) < 0.005) delayMs = 0.0;
+        if (std::abs(delaySamples) < 0.05) delaySamples = 0.0;
+        delayStr = juce::String(delayMs, 2) + " ms (" + juce::String(delaySamples, 1) + " spl)";
+    }
     g.setColour(Theme::controlSurface);
     g.fillRoundedRectangle(14.0f, delayPillY, 112.0f, 15.0f, 3.0f);
     g.setColour(Theme::borderSubtle);
@@ -313,9 +325,10 @@ void ControlBarComponent::paint(juce::Graphics& g) {
             g.fillEllipse(barX + barW - 6.0f, y + 2.5f, 6.0f, 6.0f);
         }
 
+        const float cleanDb = (std::abs(db) < 0.05f) ? 0.0f : db;
         g.setColour(db > -0.1f ? Theme::meterClip : Theme::textSecondary);
         g.setFont(juce::FontOptions(10.0f, juce::Font::plain));
-        g.drawText(db <= -119.0f ? "-inf" : (juce::String(db, 1) + " dB"),
+        g.drawText(db <= -119.0f ? "-inf" : (juce::String(cleanDb, 1) + " dB"),
                    static_cast<int>(barX + barW + 6.0f), static_cast<int>(y), 56, 14,
                    juce::Justification::centredLeft, false);
     };

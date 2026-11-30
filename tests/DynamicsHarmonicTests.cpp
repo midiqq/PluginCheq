@@ -101,6 +101,23 @@ TEST_CASE("DynamicsEngine: Captures step transient and measures Attack & Release
     REQUIRE_THAT(frame.releaseTimeMs, WithinAbs(80.0, 14.0));
     REQUIRE(frame.hasCrest);
 
+    // Verify Hold Trigger locks captured step against subsequent transients until re-armed
+    dyn.setHoldTrigger(true);
+    const float lockedAtkMs = frame.attackTimeMs;
+    const float lockedGrDb = frame.maxGrDb;
+    for (std::size_t offset = 0; offset < totalSamples; offset += hop) {
+        const std::size_t n = std::min(hop, totalSamples - offset);
+        // Feed a different (-3 dB GR) burst; held capture must NOT be overwritten
+        std::vector<double> mildMeas(n);
+        for (std::size_t k = 0; k < n; ++k) {
+            mildMeas[k] = ref[offset + k] * 0.70794578;
+        }
+        dyn.processBlock(ref.data() + offset, mildMeas.data(), n, frame);
+    }
+    REQUIRE(frame.hasTriggeredCapture);
+    REQUIRE(frame.attackTimeMs == lockedAtkMs);
+    REQUIRE(frame.maxGrDb == lockedGrDb);
+
     // Verify armRetrigger clears captured snapshot cleanly
     dyn.armRetrigger();
     dyn.processBlock(ref.data(), meas.data(), 512, frame);
@@ -113,9 +130,20 @@ TEST_CASE("HarmonicEngine: Accurately identifies sine fundamental and harmonic d
     constexpr double fs = 48000.0;
     harm.prepare(fftSize, fs);
 
-    std::vector<double> meas(fftSize);
-    // Generate 1 kHz fundamental at -6 dBFS + 2 kHz H2 at -26 dBFS (10% distortion / -20 dBc)
+    // 1. Pure distortion-free 1 kHz sine must report ~0% THD and ~0% THD+N (verifies ENBW + main-lobe notch)
+    std::vector<double> pureSine(fftSize);
     constexpr double twoPi = 6.28318530717958647692;
+    for (std::size_t i = 0; i < fftSize; ++i) {
+        pureSine[i] = std::sin(twoPi * 1000.0 * i / fs) * 0.5;
+    }
+    dsp::HarmonicFrame cleanFrame;
+    harm.processBlock(pureSine.data(), fftSize, cleanFrame);
+    REQUIRE(cleanFrame.hasData);
+    REQUIRE(cleanFrame.thdPercent < 0.01f);
+    REQUIRE(cleanFrame.thdPlusNoisePercent < 0.05f);
+
+    // 2. 1 kHz fundamental at -6 dBFS + 2 kHz H2 at -26 dBFS (10% distortion / -20 dBc)
+    std::vector<double> meas(fftSize);
     for (std::size_t i = 0; i < fftSize; ++i) {
         const double f1 = std::sin(twoPi * 1000.0 * i / fs) * 0.5; // -6 dBFS
         const double h2 = std::sin(twoPi * 2000.0 * i / fs) * 0.05; // -26 dBFS
@@ -128,8 +156,8 @@ TEST_CASE("HarmonicEngine: Accurately identifies sine fundamental and harmonic d
     REQUIRE(frame.hasData);
     REQUIRE_THAT(frame.fundamentalFreqHz, WithinAbs(1000.0, 5.0));
     REQUIRE_THAT(frame.fundamentalLevelDb, WithinAbs(-6.0, 0.5));
-    REQUIRE(frame.thdPercent > 8.0f);
-    REQUIRE(frame.thdPercent < 12.0f);
+    REQUIRE_THAT(frame.thdPercent, WithinAbs(10.0, 0.5));
+    REQUIRE_THAT(frame.thdPlusNoisePercent, WithinAbs(10.0, 0.5));
     REQUIRE(frame.harmonicRelativeDb.size() >= 1);
     REQUIRE_THAT(frame.harmonicRelativeDb[0], WithinAbs(-20.0, 1.0));
 }

@@ -61,7 +61,7 @@ public:
     }
 
     void prepare(double sampleRate) {
-        sampleRate_ = (sampleRate > 1000.0) ? sampleRate : 48000.0;
+        sampleRate_ = (std::isfinite(sampleRate) && sampleRate > 1000.0) ? sampleRate : 48000.0;
         samplesPerMs_ = std::max<std::size_t>(1, static_cast<std::size_t>(std::llround(sampleRate_ * 0.001)));
 
         const double dt = 1.0 / sampleRate_;
@@ -76,6 +76,10 @@ public:
         capInDb_.assign(kScopePoints, -90.0f);
         capOutDb_.assign(kScopePoints, -90.0f);
         capGrDb_.assign(kScopePoints, 0.0f);
+
+        stageInDb_.assign(kScopePoints, -90.0f);
+        stageOutDb_.assign(kScopePoints, -90.0f);
+        stageGrDb_.assign(kScopePoints, 0.0f);
 
         reset();
     }
@@ -97,6 +101,9 @@ public:
         std::fill(ringInDb_.begin(), ringInDb_.end(), -90.0f);
         std::fill(ringOutDb_.begin(), ringOutDb_.end(), -90.0f);
         std::fill(ringGrDb_.begin(), ringGrDb_.end(), 0.0f);
+        std::fill(stageInDb_.begin(), stageInDb_.end(), -90.0f);
+        std::fill(stageOutDb_.begin(), stageOutDb_.end(), -90.0f);
+        std::fill(stageGrDb_.begin(), stageGrDb_.end(), 0.0f);
         ringWritePos_ = 0;
         totalMsTicks_ = 0;
 
@@ -118,6 +125,14 @@ public:
         peakOut_ = 0.0f;
     }
 
+    void setHoldTrigger(bool hold) noexcept {
+        holdTrigger_ = hold;
+    }
+
+    [[nodiscard]] bool getHoldTrigger() const noexcept {
+        return holdTrigger_;
+    }
+
     void armRetrigger() noexcept {
         isCapturing_ = false;
         hasCapture_ = false;
@@ -134,7 +149,7 @@ public:
     void processBlock(const double* ref, const double* meas, std::size_t numSamples, DynamicsFrame& frame) {
         if (!ref || !meas || numSamples == 0) return;
 
-        if (binsIn_.size() != 60 || ringInDb_.size() != kScopePoints) {
+        if (binsIn_.size() != 60 || ringInDb_.size() != kScopePoints || stageInDb_.size() != kScopePoints) {
             prepare(sampleRate_);
         }
 
@@ -142,14 +157,28 @@ public:
         const float alphaRelease = 0.002f;
 
         for (std::size_t i = 0; i < numSamples; ++i) {
-            const float inVal = static_cast<float>(ref[i]);
-            const float outVal = static_cast<float>(meas[i]);
+            float inVal = std::isfinite(ref[i]) ? static_cast<float>(ref[i]) : 0.0f;
+            if (!std::isfinite(inVal) || std::abs(inVal) < 1e-20f) {
+                inVal = 0.0f;
+            } else {
+                inVal = std::clamp(inVal, -1e6f, 1e6f);
+            }
+
+            float outVal = std::isfinite(meas[i]) ? static_cast<float>(meas[i]) : 0.0f;
+            if (!std::isfinite(outVal) || std::abs(outVal) < 1e-20f) {
+                outVal = 0.0f;
+            } else {
+                outVal = std::clamp(outVal, -1e6f, 1e6f);
+            }
+
             const float inAbs = std::abs(inVal);
             const float outAbs = std::abs(outVal);
 
             // A) Static Ramp Follower & Histogram Binning (-60..0 dBFS)
             envIn_ += (inAbs > envIn_ ? alphaAttack : alphaRelease) * (inAbs - envIn_);
             envOut_ += (outAbs > envOut_ ? alphaAttack : alphaRelease) * (outAbs - envOut_);
+            if (envIn_ < 1e-20f) envIn_ = 0.0f;
+            if (envOut_ < 1e-20f) envOut_ = 0.0f;
 
             if ((i & 31) == 0 && envIn_ > 1e-4f && envOut_ > 1e-5f) {
                 const float inDb = 20.0f * std::log10(envIn_);
@@ -172,8 +201,13 @@ public:
             // B) Crest Factor Leaky Peak & RMS Trackers
             rmsInSq_ += crestRmsAlpha_ * (inVal * inVal - rmsInSq_);
             rmsOutSq_ += crestRmsAlpha_ * (outVal * outVal - rmsOutSq_);
+            if (rmsInSq_ < 1e-30f) rmsInSq_ = 0.0f;
+            if (rmsOutSq_ < 1e-30f) rmsOutSq_ = 0.0f;
+
             peakIn_ = std::max(inAbs, peakIn_ * crestPeakDecay_);
             peakOut_ = std::max(outAbs, peakOut_ * crestPeakDecay_);
+            if (peakIn_ < 1e-20f) peakIn_ = 0.0f;
+            if (peakOut_ < 1e-20f) peakOut_ = 0.0f;
 
             // C) 1-ms Resolution Envelope Accumulator for Attack/Release Scope
             msSumSqIn_ += static_cast<double>(inVal) * static_cast<double>(inVal);
@@ -193,6 +227,8 @@ public:
                 constexpr float kSmoothDown = 0.52f;
                 smoothEnvIn_ += (instIn > smoothEnvIn_ ? kSmoothUp : kSmoothDown) * (instIn - smoothEnvIn_);
                 smoothEnvOut_ += (instOut > smoothEnvOut_ ? kSmoothUp : kSmoothDown) * (instOut - smoothEnvOut_);
+                if (smoothEnvIn_ < 1e-20f) smoothEnvIn_ = 0.0f;
+                if (smoothEnvOut_ < 1e-20f) smoothEnvOut_ = 0.0f;
 
                 pushMsTick(smoothEnvIn_, smoothEnvOut_);
             }
@@ -324,18 +360,19 @@ private:
         const float preBaseDb = (preCnt > 0) ? (preSum / static_cast<float>(preCnt)) : -90.0f;
 
         // Check for upward step / transient onset (>= +4.5 dB jump above pre-baseline and >= -38 dBFS)
-        if (!isCapturing_ && totalMsTicks_ >= kPreTriggerPts) {
+        const bool canTrigger = !holdTrigger_ || !hasCapture_ || retriggerArmed_;
+        if (!isCapturing_ && canTrigger && totalMsTicks_ >= kPreTriggerPts) {
             if ((inDb - preBaseDb) >= 4.5f && inDb >= -38.0f) {
                 isCapturing_ = true;
                 capWriteIdx_ = kPreTriggerPts;
                 stepPeakInDb_ = inDb;
 
-                // Copy 50-ms pre-trigger lead-in from circular buffer
+                // Copy 50-ms pre-trigger lead-in from circular buffer into staging buffer
                 for (std::size_t p = 0; p < kPreTriggerPts; ++p) {
                     const std::size_t src = (ringWritePos_ + kScopePoints - kPreTriggerPts + p) % kScopePoints;
-                    capInDb_[p] = ringInDb_[src];
-                    capOutDb_[p] = ringOutDb_[src];
-                    capGrDb_[p] = ringGrDb_[src];
+                    stageInDb_[p] = ringInDb_[src];
+                    stageOutDb_[p] = ringOutDb_[src];
+                    stageGrDb_[p] = ringGrDb_[src];
                 }
             }
         }
@@ -347,50 +384,58 @@ private:
         ringWritePos_ = (ringWritePos_ + 1) % kScopePoints;
         ++totalMsTicks_;
 
-        // Append to active step capture if running
+        // Append to active staged step capture if running
         if (isCapturing_) {
-            if (capWriteIdx_ < kScopePoints) {
-                capInDb_[capWriteIdx_] = inDb;
-                capOutDb_[capWriteIdx_] = outDb;
-                capGrDb_[capWriteIdx_] = grDb;
-                if (capWriteIdx_ < kPreTriggerPts + 150) {
-                    stepPeakInDb_ = std::max(stepPeakInDb_, inDb);
-                }
-                ++capWriteIdx_;
-            }
-
-            if (capWriteIdx_ >= kScopePoints) {
+            if (holdTrigger_ && hasCapture_ && !retriggerArmed_) {
                 isCapturing_ = false;
-                analyzeCapturedWindow();
+            } else {
+                if (capWriteIdx_ < kScopePoints) {
+                    stageInDb_[capWriteIdx_] = inDb;
+                    stageOutDb_[capWriteIdx_] = outDb;
+                    stageGrDb_[capWriteIdx_] = grDb;
+                    if (capWriteIdx_ < kPreTriggerPts + 150) {
+                        stepPeakInDb_ = std::max(stepPeakInDb_, inDb);
+                    }
+                    ++capWriteIdx_;
+                }
+
+                if (capWriteIdx_ >= kScopePoints) {
+                    isCapturing_ = false;
+                    analyzeCapturedWindow();
+                }
             }
         }
     }
 
     void analyzeCapturedWindow() noexcept {
-        // Estimate pre-step uncompressed gain offset directly from lead-in [15..44 ms] if active, else 0
+        if (holdTrigger_ && hasCapture_ && !retriggerArmed_) {
+            return;
+        }
+
+        // Estimate pre-step uncompressed gain offset directly from lead-in [15..44 ms] if active, else lastMakeupDb_
         float grBaseSum = 0.0f;
         int grBaseCnt = 0;
         for (std::size_t k = 15; k < kPreTriggerPts - 4; ++k) {
-            if (capInDb_[k] > -52.0f) {
-                grBaseSum += (capOutDb_[k] - capInDb_[k]);
+            if (stageInDb_[k] > -52.0f) {
+                grBaseSum += (stageOutDb_[k] - stageInDb_[k]);
                 ++grBaseCnt;
             }
         }
         const float refGainOffset = (grBaseCnt > 0) ? (grBaseSum / static_cast<float>(grBaseCnt)) : lastMakeupDb_;
 
-        // Re-normalize captured GR curve relative to pre-step linear gain offset so GR starts cleanly at 0 dB
+        // Re-normalize staged GR curve relative to pre-step linear gain offset so GR starts cleanly at 0 dB
         for (std::size_t k = 0; k < kScopePoints; ++k) {
-            if (capInDb_[k] > -55.0f && capOutDb_[k] > -75.0f) {
-                capGrDb_[k] = std::clamp(capOutDb_[k] - capInDb_[k] - refGainOffset, -36.0f, 12.0f);
+            if (stageInDb_[k] > -55.0f && stageOutDb_[k] > -75.0f) {
+                stageGrDb_[k] = std::clamp(stageOutDb_[k] - stageInDb_[k] - refGainOffset, -36.0f, 12.0f);
             } else {
-                capGrDb_[k] = 0.0f;
+                stageGrDb_[k] = 0.0f;
             }
         }
 
         // Locate end of high-level burst (where input drops >= 4.5 dB below stepPeakInDb_)
         std::size_t stepDownIdx = kScopePoints - 1;
         for (std::size_t k = kPreTriggerPts + 8; k < kScopePoints; ++k) {
-            if (capInDb_[k] <= stepPeakInDb_ - 4.5f) {
+            if (stageInDb_[k] <= stepPeakInDb_ - 4.5f) {
                 stepDownIdx = k;
                 break;
             }
@@ -400,24 +445,25 @@ private:
         float minGr = 0.0f;
         std::size_t minGrIdx = kPreTriggerPts;
         for (std::size_t k = kPreTriggerPts; k <= stepDownIdx; ++k) {
-            if (capGrDb_[k] < minGr) {
-                minGr = capGrDb_[k];
+            if (stageGrDb_[k] < minGr) {
+                minGr = stageGrDb_[k];
                 minGrIdx = k;
             }
         }
 
-        // Only commit capture if meaningful gain change occurred (or if user explicitly armed retrigger)
+        // Only commit capture if a valid step burst (>= 0.5 dB gain reduction) occurred
         const float grDropAbs = std::abs(minGr);
-        if (!retriggerArmed_ && grDropAbs < 0.5f && hasCapture_) {
-            return;
-        }
-        if (!retriggerArmed_ && hasCapture_ && grDropAbs < bestCapturedGrDrop_ * 0.65f) {
+        if (grDropAbs < 0.5f) {
             return;
         }
 
+        std::copy(stageInDb_.begin(), stageInDb_.end(), capInDb_.begin());
+        std::copy(stageOutDb_.begin(), stageOutDb_.end(), capOutDb_.begin());
+        std::copy(stageGrDb_.begin(), stageGrDb_.end(), capGrDb_.begin());
+
         hasCapture_ = true;
         retriggerArmed_ = false;
-        bestCapturedGrDrop_ = std::max(bestCapturedGrDrop_ * 0.9f, grDropAbs);
+        bestCapturedGrDrop_ = holdTrigger_ ? grDropAbs : std::max(bestCapturedGrDrop_ * 0.9f, grDropAbs);
         maxGrDb_ = minGr;
 
         // 1. Attack time (63.2% time constant from kPreTriggerPts to minGrIdx)
@@ -493,6 +539,7 @@ private:
     std::size_t ringWritePos_ = 0;
     std::size_t totalMsTicks_ = 0;
 
+    bool holdTrigger_ = true;
     bool isCapturing_ = false;
     bool hasCapture_ = false;
     bool retriggerArmed_ = true;
@@ -502,6 +549,9 @@ private:
     std::vector<float> capInDb_;
     std::vector<float> capOutDb_;
     std::vector<float> capGrDb_;
+    std::vector<float> stageInDb_;
+    std::vector<float> stageOutDb_;
+    std::vector<float> stageGrDb_;
 
     float attackEndMs_ = -1.0f;
     float releaseOnsetMs_ = -1.0f;

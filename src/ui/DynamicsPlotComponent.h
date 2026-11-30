@@ -25,6 +25,7 @@ namespace ui {
 class DynamicsPlotComponent final : public juce::Component {
 public:
     std::function<void()> onRetriggerClicked;
+    std::function<void(bool)> onHoldTriggerChanged;
 
     DynamicsPlotComponent() {
         setOpaque(true);
@@ -54,6 +55,7 @@ public:
         holdTriggerBtn_.setToggleState(true, juce::dontSendNotification);
         holdTriggerBtn_.onClick = [this] {
             holdTrigger_ = holdTriggerBtn_.getToggleState();
+            if (onHoldTriggerChanged) onHoldTriggerChanged(holdTrigger_);
             repaint();
         };
         addChildComponent(holdTriggerBtn_);
@@ -61,6 +63,7 @@ public:
         retriggerBtn_.onClick = [this] {
             holdTrigger_ = true;
             holdTriggerBtn_.setToggleState(true, juce::dontSendNotification);
+            if (onHoldTriggerChanged) onHoldTriggerChanged(holdTrigger_);
             if (onRetriggerClicked) onRetriggerClicked();
             repaint();
         };
@@ -506,12 +509,16 @@ private:
 
             // 4. Automatic Step / Attack / Release Vertical Cursor Markers when showing captured transient
             if (useCaptured) {
-                auto drawAutoMarker = [&](float ms, juce::Colour col, const juce::String& tag, float tagYOffset) {
+                auto drawAutoMarkerLine = [&](float ms, juce::Colour col, float alpha) {
                     if (ms < 0.0f || ms > maxTimeMs) return;
                     const float mx = msToX(ms);
-                    g.setColour(col.withAlpha(0.75f));
+                    g.setColour(col.withAlpha(alpha));
                     g.drawVerticalLine(static_cast<int>(mx), area.getY() + 36.0f, area.getBottom());
+                };
 
+                auto drawAutoMarkerPill = [&](float ms, juce::Colour col, const juce::String& tag, float tagYOffset) {
+                    if (ms < 0.0f || ms > maxTimeMs) return;
+                    const float mx = msToX(ms);
                     const float tagW = 78.0f;
                     const float tagX = std::clamp(mx + 4.0f, area.getX() + 4.0f, area.getRight() - tagW - 4.0f);
                     const float tagY = area.getBottom() - tagYOffset;
@@ -524,18 +531,31 @@ private:
                     g.drawText(tag, static_cast<int>(tagX), static_cast<int>(tagY), static_cast<int>(tagW), 16, juce::Justification::centred, false);
                 };
 
-                drawAutoMarker(frame_.stepOnsetMs, Theme::textSecondary, "ONSET 0 ms", 56.0f);
-                if (frame_.attackEndMs > frame_.stepOnsetMs) {
-                    drawAutoMarker(frame_.attackEndMs, Theme::traceMagnitude,
-                                   "ATK " + juce::String(frame_.attackTimeMs, 1) + " ms", 38.0f);
+                const bool hasAtk = (frame_.attackEndMs > frame_.stepOnsetMs);
+                const bool hasRelStart = (frame_.releaseOnsetMs > 0.0f);
+                const bool hasRelEnd = (frame_.releaseEndMs > frame_.releaseOnsetMs && hasRelStart);
+
+                // Pass 1: Draw all vertical cursor lines first (xOnset, xAtk, xRelStart, xRelEnd)
+                drawAutoMarkerLine(frame_.stepOnsetMs, Theme::textSecondary, 0.75f);
+                if (hasAtk) {
+                    drawAutoMarkerLine(frame_.attackEndMs, Theme::traceMagnitude, 0.75f);
                 }
-                if (frame_.releaseOnsetMs > 0.0f) {
-                    g.setColour(Theme::tracePhase.withAlpha(0.45f));
-                    g.drawVerticalLine(static_cast<int>(msToX(frame_.releaseOnsetMs)), area.getY() + 36.0f, area.getBottom());
+                if (hasRelStart) {
+                    drawAutoMarkerLine(frame_.releaseOnsetMs, Theme::tracePhase, 0.45f);
                 }
-                if (frame_.releaseEndMs > frame_.releaseOnsetMs && frame_.releaseOnsetMs > 0.0f) {
-                    drawAutoMarker(frame_.releaseEndMs, Theme::tracePhase,
-                                   "REL " + juce::String(frame_.releaseTimeMs, 1) + " ms", 20.0f);
+                if (hasRelEnd) {
+                    drawAutoMarkerLine(frame_.releaseEndMs, Theme::tracePhase, 0.75f);
+                }
+
+                // Pass 2: Draw all text pills on top so no vertical line cuts across a pill
+                drawAutoMarkerPill(frame_.stepOnsetMs, Theme::textSecondary, "ONSET 0 ms", 56.0f);
+                if (hasAtk) {
+                    drawAutoMarkerPill(frame_.attackEndMs, Theme::traceMagnitude,
+                                       "ATK " + juce::String(frame_.attackTimeMs, 1) + " ms", 38.0f);
+                }
+                if (hasRelEnd) {
+                    drawAutoMarkerPill(frame_.releaseEndMs, Theme::tracePhase,
+                                       "REL " + juce::String(frame_.releaseTimeMs, 1) + " ms", 20.0f);
                 }
             }
 
@@ -583,7 +603,7 @@ private:
             const std::size_t idx = std::clamp<std::size_t>(static_cast<std::size_t>(std::llround(hoverMs)), 0, nPts - 1);
             const float relMs = useCaptured ? (hoverMs - frame_.stepOnsetMs) : hoverMs;
 
-            const juce::String hudText = "t: " + juce::String(relMs, 0) + " ms   |   In: "
+            const juce::String hudText = "t: " + juce::String(juce::roundToInt(relMs)) + " ms   |   In: "
                 + juce::String(inVec[idx], 1) + " dB   |   Out: "
                 + juce::String(outVec[idx], 1) + " dB   |   GR: "
                 + juce::String(grVec[idx], 1) + " dB";

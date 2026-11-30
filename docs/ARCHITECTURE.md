@@ -23,20 +23,20 @@ PluginCheq está estructurado en tres niveles de ejecución desacoplados mediant
 │                   Analysis Worker Thread (Background)                  │
 │                                                                        │
 │   - Radix-2 64-bit FFT Engine (FftEngine.h)                           │
-│   - Transfer Function Engine: H1(f), H2(f), Coherence γ²               │
-│   - Sub-sample GCC-PHAT Delay Finder (DelayFinder.h)                   │
-│   - 1/24 to 1/1 Octave Spectrum Smoothing (O(N) Prefix Sums)           │
-│   - Dynamics Engine: Threshold & Ratio piecewise linear regression     │
-│   - Harmonic Engine: 7-term Blackman-Harris, H1..H8 extraction, THD    │
+│   - Transfer Function Engine: H1(f), H2(f), Coherence (Smaart Blank %)   │
+│   - Sub-sample GCC-PHAT Delay Finder (DelayFinder.h)                     │
+│   - 1/24 to 1/1 Octave Spectrum Smoothing (O(N) Prefix Sums)             │
+│   - Dual-Mode Dynamics Engine: Ramp (Makeup Null) + 600ms Atk/Rel Scope  │
+│   - Harmonic Engine: 7-term Blackman-Harris, H1..H8 extraction, THD      │
 └───────────────────────────────────────────────────────┬────────────────┘
                                                         │ (TripleBuffer.h)
                                                         ▼
 ┌────────────────────────────────────────────────────────────────────────┐
-│                         UI Thread (60 FPS)                             │
+│                         UI Thread (30-60 FPS)                          │
 │                                                                        │
 │   - Monotonically updated snapshot consumption (Zero allocations)      │
 │   - High-DPI Vector Graphics via JUCE Graphics Context                 │
-│   - Pinned delta readout cursors & A/B snapshot comparisons            │
+│   - Offscreen PNG snapshot verification & A/B snapshot comparisons     │
 └────────────────────────────────────────────────────────────────────────┘
 ```
 

@@ -18,6 +18,18 @@ void TransferFunctionEngine::configure(const TransferFunctionConfig& config) {
     if (config_.fftSize < 64) {
         config_.fftSize = 64;
     }
+    if (!std::isfinite(config_.sampleRate) || config_.sampleRate <= 0.0) {
+        config_.sampleRate = 48000.0;
+    }
+    if (!std::isfinite(config_.exponentialAlpha)) {
+        config_.exponentialAlpha = 0.15;
+    }
+    if (!std::isfinite(config_.hopFraction)) {
+        config_.hopFraction = 0.25;
+    }
+    if (!std::isfinite(config_.delayCompensationSamples)) {
+        config_.delayCompensationSamples = 0.0;
+    }
     config_.exponentialAlpha = std::clamp(config_.exponentialAlpha, 0.005, 1.0);
     config_.linearAverageCount = std::max<std::size_t>(1, config_.linearAverageCount);
     config_.hopFraction = std::clamp(config_.hopFraction, 0.0625, 1.0);
@@ -62,6 +74,10 @@ void TransferFunctionEngine::resetAveraging() {
 void TransferFunctionEngine::processFrame(const double* referenceFrame,
                                           const double* measurementFrame,
                                           TransferFunctionFrame& outFrame) {
+    if (window_.size() != config_.fftSize) {
+        configure(config_);
+    }
+
     const std::size_t N = config_.fftSize;
     const std::size_t numBins = N / 2 + 1;
 
@@ -70,11 +86,19 @@ void TransferFunctionEngine::processFrame(const double* referenceFrame,
     }
     outFrame.sampleRate = config_.sampleRate;
 
-    // 1. Apply analysis window
+    if (!referenceFrame || !measurementFrame) {
+        return;
+    }
+
+    // 1. Sanitize inputs (NaN / Inf / subnormal / overflow guard) and apply analysis window
     for (std::size_t n = 0; n < N; ++n) {
         const double w = window_[n];
-        windowedRef_[n] = referenceFrame[n] * w;
-        windowedMeas_[n] = measurementFrame[n] * w;
+        const double refSample = std::isfinite(referenceFrame[n]) ? referenceFrame[n] : 0.0;
+        const double measSample = std::isfinite(measurementFrame[n]) ? measurementFrame[n] : 0.0;
+        const double cleanRef = (std::abs(refSample) > 1e-150) ? std::clamp(refSample, -1e12, 1e12) : 0.0;
+        const double cleanMeas = (std::abs(measSample) > 1e-150) ? std::clamp(measSample, -1e12, 1e12) : 0.0;
+        windowedRef_[n] = cleanRef * w;
+        windowedMeas_[n] = cleanMeas * w;
     }
 
     // 2. Compute forward FFTs
@@ -92,13 +116,26 @@ void TransferFunctionEngine::processFrame(const double* referenceFrame,
             const auto& X = specRef_[k];
             const auto& Y = specMeas_[k];
 
-            const double sxx = std::norm(X);
-            const double syy = std::norm(Y);
-            const std::complex<double> sxy = Y * std::conj(X);
+            const double rawSxx = std::norm(X);
+            const double rawSyy = std::norm(Y);
+            const std::complex<double> rawSxy = Y * std::conj(X);
 
-            avgGxx_[k] = alpha * sxx + oneMinusAlpha * avgGxx_[k];
-            avgGyy_[k] = alpha * syy + oneMinusAlpha * avgGyy_[k];
-            avgGxy_[k] = alpha * sxy + oneMinusAlpha * avgGxy_[k];
+            const double sxx = (std::isfinite(rawSxx) && rawSxx > 1e-300) ? rawSxx : 0.0;
+            const double syy = (std::isfinite(rawSyy) && rawSyy > 1e-300) ? rawSyy : 0.0;
+            const std::complex<double> sxy = (std::isfinite(rawSxy.real()) && std::isfinite(rawSxy.imag()))
+                ? rawSxy
+                : std::complex<double>{0.0, 0.0};
+
+            const double nextGxx = alpha * sxx + oneMinusAlpha * avgGxx_[k];
+            const double nextGyy = alpha * syy + oneMinusAlpha * avgGyy_[k];
+            const std::complex<double> nextGxy = alpha * sxy + oneMinusAlpha * avgGxy_[k];
+
+            avgGxx_[k] = (std::isfinite(nextGxx) && nextGxx > 1e-300) ? nextGxx : 0.0;
+            avgGyy_[k] = (std::isfinite(nextGyy) && nextGyy > 1e-300) ? nextGyy : 0.0;
+            avgGxy_[k] = (std::isfinite(nextGxy.real()) && std::isfinite(nextGxy.imag())
+                          && (std::abs(nextGxy.real()) > 1e-300 || std::abs(nextGxy.imag()) > 1e-300))
+                ? nextGxy
+                : std::complex<double>{0.0, 0.0};
         }
     } else {
         // Linear sliding block average over up to linearAverageCount frames
@@ -114,18 +151,27 @@ void TransferFunctionEngine::processFrame(const double* referenceFrame,
             const auto& X = specRef_[k];
             const auto& Y = specMeas_[k];
 
-            const double sxx = std::norm(X);
-            const double syy = std::norm(Y);
-            const std::complex<double> sxy = Y * std::conj(X);
+            const double rawSxx = std::norm(X);
+            const double rawSyy = std::norm(Y);
+            const std::complex<double> rawSxy = Y * std::conj(X);
+
+            const double sxx = (std::isfinite(rawSxx) && rawSxx > 1e-300) ? rawSxx : 0.0;
+            const double syy = (std::isfinite(rawSyy) && rawSyy > 1e-300) ? rawSyy : 0.0;
+            const std::complex<double> sxy = (std::isfinite(rawSxy.real()) && std::isfinite(rawSxy.imag()))
+                ? rawSxy
+                : std::complex<double>{0.0, 0.0};
 
             if (bufferFull) {
                 const double sumGxx = avgGxx_[k] * static_cast<double>(M) - slotGxx[k] + sxx;
                 const double sumGyy = avgGyy_[k] * static_cast<double>(M) - slotGyy[k] + syy;
                 const auto sumGxy = avgGxy_[k] * static_cast<double>(M) - slotGxy[k] + sxy;
 
-                avgGxx_[k] = std::max(0.0, sumGxx / static_cast<double>(M));
-                avgGyy_[k] = std::max(0.0, sumGyy / static_cast<double>(M));
-                avgGxy_[k] = sumGxy / static_cast<double>(M);
+                avgGxx_[k] = std::isfinite(sumGxx) ? std::max(0.0, sumGxx / static_cast<double>(M)) : 0.0;
+                avgGyy_[k] = std::isfinite(sumGyy) ? std::max(0.0, sumGyy / static_cast<double>(M)) : 0.0;
+                const auto nextGxy = sumGxy / static_cast<double>(M);
+                avgGxy_[k] = (std::isfinite(nextGxy.real()) && std::isfinite(nextGxy.imag()))
+                    ? nextGxy
+                    : std::complex<double>{0.0, 0.0};
             } else {
                 const double prevN = static_cast<double>(histFilled_);
                 const double currN = static_cast<double>(newCount);
@@ -170,7 +216,9 @@ void TransferFunctionEngine::processFrame(const double* referenceFrame,
     outFrame.delayEstimate = delayFinder_.estimate(avgGxy_, config_.sampleRate);
 
     // 5. Compute H1, H2, Magnitude, Wrapped Phase, and Squared Coherence
-    const double delayComp = config_.delayCompensationSamples;
+    const double delayComp = std::isfinite(config_.delayCompensationSamples)
+        ? config_.delayCompensationSamples
+        : 0.0;
     const bool applyDelayComp = (std::abs(delayComp) > 1e-9);
     const double twoPiOverN = (2.0 * kPi) / static_cast<double>(N);
 
@@ -194,18 +242,25 @@ void TransferFunctionEngine::processFrame(const double* referenceFrame,
         // H1 = (Gxy / Gxx) * e^{+j * 2*pi*k*D/N}
         const std::complex<double> h1 = (gxy / (gxx + kEpsilon)) * phaseComp;
         const double h1Mag = std::abs(h1);
-        outFrame.magnitudeDb[k] = 20.0 * std::log10(std::max(h1Mag, kMinMagnitude));
-        outFrame.phaseWrappedDeg[k] = std::atan2(h1.imag(), h1.real()) * kRadToDeg;
+        const double safeH1Mag = std::isfinite(h1Mag) ? std::max(h1Mag, kMinMagnitude) : kMinMagnitude;
+        outFrame.magnitudeDb[k] = 20.0 * std::log10(safeH1Mag);
+        outFrame.phaseWrappedDeg[k] = (std::isfinite(h1.real()) && std::isfinite(h1.imag()))
+            ? (std::atan2(h1.imag(), h1.real()) * kRadToDeg)
+            : 0.0;
 
         // H2 = (Gyy / Gyx) * e^{+j * 2*pi*k*D/N}
         const std::complex<double> gyx = std::conj(gxy);
         const std::complex<double> h2 = (gyy / (gyx + std::complex<double>{kEpsilon, 0.0})) * phaseComp;
         const double h2Mag = std::abs(h2);
-        outFrame.h2MagnitudeDb[k] = 20.0 * std::log10(std::max(h2Mag, kMinMagnitude));
+        const double safeH2Mag = std::isfinite(h2Mag) ? std::max(h2Mag, kMinMagnitude) : kMinMagnitude;
+        outFrame.h2MagnitudeDb[k] = 20.0 * std::log10(safeH2Mag);
 
         // Coherence gamma^2 = |Gxy|^2 / (Gxx * Gyy)
         const double denom = gxx * gyy + kEpsilon;
-        const double coh = std::norm(gxy) / denom;
+        double coh = std::norm(gxy) / denom;
+        if (!std::isfinite(coh)) {
+            coh = 0.0;
+        }
         outFrame.coherence[k] = std::clamp(coh, 0.0, 1.0);
     }
 

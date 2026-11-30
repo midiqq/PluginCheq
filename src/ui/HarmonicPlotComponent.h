@@ -141,7 +141,10 @@ public:
             float pillX = badgeX + 185.0f;
 
             // Fundamental Badge
-            juce::String f0Str = "f0: " + juce::String(frame_.fundamentalFreqHz, 0) + " Hz ("
+            const juce::String f0FreqStr = (frame_.fundamentalFreqHz >= 100.0f)
+                ? juce::String(juce::roundToInt(frame_.fundamentalFreqHz))
+                : juce::String(frame_.fundamentalFreqHz, 1);
+            juce::String f0Str = "f0: " + f0FreqStr + " Hz ("
                                + juce::String(frame_.fundamentalLevelDb, 1) + " dB)";
             const float f0W = 140.0f;
             g.setColour(Theme::controlSurface);
@@ -243,14 +246,16 @@ public:
                         g.drawText("f0", static_cast<int>(f0X - 14.0f), static_cast<int>(f0Y - 20.0f), 28, 14, juce::Justification::centred, false);
                     }
 
-                    // Highlight Harmonics H2..H8
+                    // Highlight Harmonics H2..H8 (only when level exceeds -135 dB floor)
                     const std::size_t numHarmonics = std::min(frame_.harmonicFreqsHz.size(), frame_.harmonicLevelsDb.size());
                     for (std::size_t h = 0; h < numHarmonics; ++h) {
                         const float hf = frame_.harmonicFreqsHz[h];
                         if (hf < minF || hf > maxF) continue;
+                        const float rawHDb = frame_.harmonicLevelsDb[h];
+                        if (rawHDb <= -135.0f) continue;
 
                         const float hx = freqToX(hf);
-                        const float hdb = std::clamp(frame_.harmonicLevelsDb[h], minDb, maxDb);
+                        const float hdb = std::clamp(rawHDb, minDb, maxDb);
                         const float hy = dbToY(hdb);
                         const int harmonicNum = static_cast<int>(h + 2);
 

@@ -23,10 +23,21 @@ public:
     void tickForTesting() { timerCallback(); }
     void setViewForTesting(int viewIndex, int dynSubMode = 0) {
         currentView_ = viewIndex;
+        controlBar_.setActiveViewTab(currentView_);
         plot_.setVisible(currentView_ == 0);
         dynamicsPlot_.setVisible(currentView_ == 1);
         harmonicPlot_.setVisible(currentView_ == 2);
         dynamicsPlot_.setSubModeForTesting(dynSubMode);
+        resized();
+    }
+    void setAdvancedOpenForTesting(bool open) {
+        isAdvancedOpen_ = open;
+        controlBar_.setAdvancedOpen(isAdvancedOpen_);
+        resized();
+    }
+    void setHelpOpenForTesting(bool open) {
+        helpOverlay_.setVisible(open);
+        if (open) helpOverlay_.toFront(false);
         resized();
     }
 

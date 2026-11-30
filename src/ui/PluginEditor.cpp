@@ -15,6 +15,9 @@ PluginEditor::PluginEditor(plugin::DSPAnalysisProcessor& processor)
     addChildComponent(harmonicPlot_);
     addChildComponent(helpOverlay_);
 
+    dynamicsPlot_.onHoldTriggerChanged = [this](bool hold) {
+        processor_.worker().setHoldDynamics(hold);
+    };
     dynamicsPlot_.onRetriggerClicked = [this] {
         processor_.worker().requestRetriggerDynamics();
     };
@@ -30,6 +33,8 @@ PluginEditor::PluginEditor(plugin::DSPAnalysisProcessor& processor)
     controlBar_.onFreezeChanged = [this](bool frozen) {
         isFrozen_ = frozen;
     };
+    plot_.setShowSnapshotA(false);
+    plot_.setShowSnapshotB(false);
     controlBar_.onStoreSnapshotA = [this] {
         plot_.setSnapshotA(latestFrame_);
     };

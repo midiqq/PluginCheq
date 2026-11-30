@@ -40,6 +40,7 @@ public:
                       int routingMode,
                       const dsp::DelayEstimate& delayEstimate);
 
+    void setActiveViewTab(int viewIndex);
     void setAdvancedOpen(bool isOpen);
     bool isAdvancedOpen() const noexcept { return isAdvancedOpen_; }
 

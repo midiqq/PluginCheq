@@ -7,42 +7,45 @@
 namespace plugin {
 
 namespace {
-void extractChannel(const juce::AudioBuffer<float>& busBuffer,
-                    dsp::ChannelMode mode,
-                    int numSamples,
-                    double* dest,
-                    float& outPeak) noexcept {
+void extractChannelMono(const juce::AudioBuffer<float>& busBuffer,
+                        dsp::ChannelMode mode,
+                        int startSample,
+                        int numSamples,
+                        double* dest,
+                        float& ioPeak) noexcept {
     const int numCh = busBuffer.getNumChannels();
     if (numCh <= 0) {
         std::fill_n(dest, numSamples, 0.0);
-        outPeak = 0.0f;
         return;
     }
 
-    const float* chL = busBuffer.getReadPointer(0);
-    const float* chR = (numCh > 1) ? busBuffer.getReadPointer(1) : chL;
+    const float* chL = busBuffer.getReadPointer(0) + startSample;
+    const float* chR = ((numCh > 1) ? busBuffer.getReadPointer(1) : busBuffer.getReadPointer(0)) + startSample;
 
-    float peak = 0.0f;
+    float peak = ioPeak;
     if (mode == dsp::ChannelMode::Left) {
         for (int i = 0; i < numSamples; ++i) {
             const float s = chL[i];
-            dest[i] = static_cast<double>(s);
-            peak = std::max(peak, std::abs(s));
+            const double v = std::isfinite(s) ? static_cast<double>(s) : 0.0;
+            dest[i] = v;
+            peak = std::max(peak, static_cast<float>(std::abs(v)));
         }
     } else if (mode == dsp::ChannelMode::Right) {
         for (int i = 0; i < numSamples; ++i) {
             const float s = chR[i];
-            dest[i] = static_cast<double>(s);
-            peak = std::max(peak, std::abs(s));
+            const double v = std::isfinite(s) ? static_cast<double>(s) : 0.0;
+            dest[i] = v;
+            peak = std::max(peak, static_cast<float>(std::abs(v)));
         }
     } else {
         for (int i = 0; i < numSamples; ++i) {
             const float s = 0.5f * (chL[i] + chR[i]);
-            dest[i] = static_cast<double>(s);
-            peak = std::max(peak, std::abs(s));
+            const double v = std::isfinite(s) ? static_cast<double>(s) : 0.0;
+            dest[i] = v;
+            peak = std::max(peak, static_cast<float>(std::abs(v)));
         }
     }
-    outPeak = peak;
+    ioPeak = peak;
 }
 } // namespace
 
@@ -52,9 +55,22 @@ DSPAnalysisProcessor::DSPAnalysisProcessor()
                          .withOutput("Main Output", juce::AudioChannelSet::stereo(), true)
                          .withInput("Sidechain (Reference)", juce::AudioChannelSet::stereo(), false)),
       apvts_(*this, nullptr, "PARAMETERS", createParameterLayout()) {
-    scratchMain_.assign(16384, 0.0);
-    scratchSidechain_.assign(16384, 0.0);
-    tapFloatScratch_.assign(16384, 0.0f);
+    routingModeParam_      = apvts_.getRawParameterValue(ParamID::routingMode);
+    tapChannelParam_       = apvts_.getRawParameterValue(ParamID::tapChannel);
+    swapRefMeasParam_      = apvts_.getRawParameterValue(ParamID::swapRefMeas);
+    channelModeParam_      = apvts_.getRawParameterValue(ParamID::channelMode);
+    fftSizeIndexParam_     = apvts_.getRawParameterValue(ParamID::fftSizeIndex);
+    windowTypeParam_       = apvts_.getRawParameterValue(ParamID::windowType);
+    averagingModeParam_    = apvts_.getRawParameterValue(ParamID::averagingMode);
+    averagingAlphaParam_   = apvts_.getRawParameterValue(ParamID::averagingAlpha);
+    linearAvgCountParam_   = apvts_.getRawParameterValue(ParamID::linearAvgCount);
+    smoothingModeParam_    = apvts_.getRawParameterValue(ParamID::smoothingMode);
+    delayCompEnabledParam_ = apvts_.getRawParameterValue(ParamID::delayCompEnabled);
+    delayCompMsParam_      = apvts_.getRawParameterValue(ParamID::delayCompMs);
+
+    scratchMain_.assign(32768, 0.0);
+    scratchSidechain_.assign(32768, 0.0);
+    tapFloatScratch_.assign(32768, 0.0f);
 
     apvts_.addParameterListener(ParamID::fftSizeIndex, this);
     apvts_.addParameterListener(ParamID::windowType, this);
@@ -110,15 +126,22 @@ bool DSPAnalysisProcessor::isBusesLayoutSupported(const BusesLayout& layouts) co
 }
 
 void DSPAnalysisProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
-    currentSampleRate_.store(sampleRate, std::memory_order_relaxed);
-    currentBlockSize_.store(samplesPerBlock, std::memory_order_relaxed);
+    const double safeSampleRate = (std::isfinite(sampleRate) && sampleRate > 1000.0) ? sampleRate : 48000.0;
+    const int safeBlockSize = std::max(1, samplesPerBlock);
 
-    const std::size_t maxBlock = static_cast<std::size_t>(std::max(4096, samplesPerBlock * 2));
+    currentSampleRate_.store(safeSampleRate, std::memory_order_relaxed);
+    currentBlockSize_.store(safeBlockSize, std::memory_order_relaxed);
+
+    const std::size_t maxBlock = std::max<std::size_t>(32768, static_cast<std::size_t>(safeBlockSize) * 2);
     scratchMain_.assign(maxBlock, 0.0);
     scratchSidechain_.assign(maxBlock, 0.0);
     tapFloatScratch_.assign(maxBlock, 0.0f);
 
-    worker_.prepare(sampleRate, maxBlock);
+    if (registeredTapChannel_ >= 0) {
+        dsp::InterPluginBus::getInstance().registerSender(registeredTapChannel_, "TapSender", safeSampleRate);
+    }
+
+    worker_.prepare(safeSampleRate, maxBlock);
     syncWorkerConfig();
 }
 
@@ -139,40 +162,48 @@ void DSPAnalysisProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     }
 
     auto mainBus = getBusBuffer(buffer, true, 0);
-    const int safeSamples = std::min(numSamples, static_cast<int>(scratchMain_.size()));
     const auto chMode = static_cast<dsp::ChannelMode>(
-        static_cast<int>(apvts_.getRawParameterValue(ParamID::channelMode)->load(std::memory_order_relaxed)));
-    const bool swap =
-        apvts_.getRawParameterValue(ParamID::swapRefMeas)->load(std::memory_order_relaxed) >= 0.5f;
+        static_cast<int>(channelModeParam_->load(std::memory_order_relaxed)));
+    const bool swap = swapRefMeasParam_->load(std::memory_order_relaxed) >= 0.5f;
 
     const auto routing = static_cast<dsp::RoutingMode>(
-        static_cast<int>(apvts_.getRawParameterValue(ParamID::routingMode)->load(std::memory_order_relaxed)));
+        static_cast<int>(routingModeParam_->load(std::memory_order_relaxed)));
     currentRoutingMode_.store(static_cast<int>(routing), std::memory_order_relaxed);
 
-    const int tapCh = static_cast<int>(
-        apvts_.getRawParameterValue(ParamID::tapChannel)->load(std::memory_order_relaxed));
-
-    // Extract main processed audio
-    float mainPeak = 0.0f;
-    extractChannel(mainBus, chMode, safeSamples, scratchMain_.data(), mainPeak);
+    const int tapCh = std::max(0, static_cast<int>(tapChannelParam_->load(std::memory_order_relaxed)));
+    const int chunkCap = static_cast<int>(scratchMain_.size());
+    if (chunkCap <= 0) {
+        return;
+    }
 
     // MODE 1: Tap Sender (Pre-FX tap in Ableton or any DAW)
     if (routing == dsp::RoutingMode::TapSender) {
         if (registeredTapChannel_ != tapCh) {
-            if (registeredTapChannel_ >= 0) dsp::InterPluginBus::getInstance().unregisterSender(registeredTapChannel_);
+            if (registeredTapChannel_ >= 0) {
+                dsp::InterPluginBus::getInstance().unregisterSender(registeredTapChannel_);
+            }
             registeredTapChannel_ = tapCh;
-            dsp::InterPluginBus::getInstance().registerSender(tapCh, "TapSender", currentSampleRate_.load(std::memory_order_relaxed));
+            dsp::InterPluginBus::getInstance().registerSender(
+                tapCh, "TapSender", currentSampleRate_.load(std::memory_order_relaxed));
         }
 
-        // Push current signal to inter-plugin bus as float
-        for (int i = 0; i < safeSamples; ++i) {
-            tapFloatScratch_[i] = static_cast<float>(scratchMain_[i]);
+        float mainPeak = 0.0f;
+        for (int offset = 0; offset < numSamples; offset += chunkCap) {
+            const int chunkSamples = std::min(numSamples - offset, chunkCap);
+            extractChannelMono(mainBus, chMode, offset, chunkSamples, scratchMain_.data(), mainPeak);
+
+            for (int i = 0; i < chunkSamples; ++i) {
+                const float s = static_cast<float>(scratchMain_[i]);
+                tapFloatScratch_[i] = std::isfinite(s) ? s : 0.0f;
+            }
+            dsp::InterPluginBus::getInstance().pushSamples(
+                tapCh, tapFloatScratch_.data(), static_cast<std::size_t>(chunkSamples));
         }
-        dsp::InterPluginBus::getInstance().pushSamples(tapCh, tapFloatScratch_.data(), static_cast<std::size_t>(safeSamples));
 
         refPeak_.store(mainPeak, std::memory_order_relaxed);
         measPeak_.store(0.0f, std::memory_order_relaxed);
         tapBusActive_.store(true, std::memory_order_relaxed);
+        sidechainActive_.store(false, std::memory_order_relaxed);
         return; // Sender only passes audio through bit-accurately and broadcasts to receiver
     }
 
@@ -182,8 +213,8 @@ void DSPAnalysisProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         registeredTapChannel_ = -1;
     }
 
+    float mainPeak = 0.0f;
     float refPeak = 0.0f;
-    bool hasReference = false;
 
     // MODE 2: Plugin Tap Bus (Receiver mode - connects to Tap Sender before FX)
     if (routing == dsp::RoutingMode::PluginTapBus) {
@@ -191,21 +222,34 @@ void DSPAnalysisProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         tapBusActive_.store(senderActive, std::memory_order_relaxed);
         sidechainActive_.store(false, std::memory_order_relaxed);
 
-        if (senderActive) {
-            const std::size_t read = dsp::InterPluginBus::getInstance().pullSamples(
-                tapCh, tapFloatScratch_.data(), static_cast<std::size_t>(safeSamples));
+        for (int offset = 0; offset < numSamples; offset += chunkCap) {
+            const int chunkSamples = std::min(numSamples - offset, chunkCap);
+            extractChannelMono(mainBus, chMode, offset, chunkSamples, scratchMain_.data(), mainPeak);
 
-            for (std::size_t i = 0; i < read; ++i) {
-                const double s = static_cast<double>(tapFloatScratch_[i]);
-                scratchSidechain_[i] = s;
-                refPeak = std::max(refPeak, static_cast<float>(std::abs(s)));
+            if (senderActive) {
+                const std::size_t read = dsp::InterPluginBus::getInstance().pullSamples(
+                    tapCh, tapFloatScratch_.data(), static_cast<std::size_t>(chunkSamples));
+
+                for (std::size_t i = 0; i < read; ++i) {
+                    const float s = tapFloatScratch_[i];
+                    const double v = std::isfinite(s) ? static_cast<double>(s) : 0.0;
+                    scratchSidechain_[i] = v;
+                    refPeak = std::max(refPeak, static_cast<float>(std::abs(v)));
+                }
+                if (read < static_cast<std::size_t>(chunkSamples)) {
+                    std::fill_n(scratchSidechain_.data() + read,
+                                static_cast<std::size_t>(chunkSamples) - read,
+                                0.0);
+                }
+            } else {
+                std::fill_n(scratchSidechain_.data(), chunkSamples, 0.0);
             }
-            if (read < static_cast<std::size_t>(safeSamples)) {
-                std::fill_n(scratchSidechain_.data() + read, safeSamples - read, 0.0);
+
+            if (!swap) {
+                worker_.pushAudioBlock(scratchSidechain_.data(), scratchMain_.data(), static_cast<std::size_t>(chunkSamples));
+            } else {
+                worker_.pushAudioBlock(scratchMain_.data(), scratchSidechain_.data(), static_cast<std::size_t>(chunkSamples));
             }
-            hasReference = (read > 0);
-        } else {
-            std::fill_n(scratchSidechain_.data(), safeSamples, 0.0);
         }
     }
     // MODE 0: Standard DAW Sidechain Bus (Reaper, Cubase, Studio One)
@@ -216,24 +260,31 @@ void DSPAnalysisProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         const bool hasSidechain = scBusEnabled && (scChannels > 0);
         sidechainActive_.store(hasSidechain, std::memory_order_relaxed);
 
-        if (hasSidechain) {
-            auto scBus = getBusBuffer(buffer, true, 1);
-            extractChannel(scBus, chMode, safeSamples, scratchSidechain_.data(), refPeak);
-            hasReference = true;
-        } else {
-            std::fill_n(scratchSidechain_.data(), safeSamples, 0.0);
+        for (int offset = 0; offset < numSamples; offset += chunkCap) {
+            const int chunkSamples = std::min(numSamples - offset, chunkCap);
+            extractChannelMono(mainBus, chMode, offset, chunkSamples, scratchMain_.data(), mainPeak);
+
+            if (hasSidechain) {
+                auto scBus = getBusBuffer(buffer, true, 1);
+                extractChannelMono(scBus, chMode, offset, chunkSamples, scratchSidechain_.data(), refPeak);
+            } else {
+                std::fill_n(scratchSidechain_.data(), chunkSamples, 0.0);
+            }
+
+            if (!swap) {
+                worker_.pushAudioBlock(scratchSidechain_.data(), scratchMain_.data(), static_cast<std::size_t>(chunkSamples));
+            } else {
+                worker_.pushAudioBlock(scratchMain_.data(), scratchSidechain_.data(), static_cast<std::size_t>(chunkSamples));
+            }
         }
     }
 
-    // Default: Reference (scratchSidechain_) vs Measurement (scratchMain_)
     if (!swap) {
         refPeak_.store(refPeak, std::memory_order_relaxed);
         measPeak_.store(mainPeak, std::memory_order_relaxed);
-        worker_.pushAudioBlock(scratchSidechain_.data(), scratchMain_.data(), static_cast<std::size_t>(safeSamples));
     } else {
         refPeak_.store(mainPeak, std::memory_order_relaxed);
         measPeak_.store(refPeak, std::memory_order_relaxed);
-        worker_.pushAudioBlock(scratchMain_.data(), scratchSidechain_.data(), static_cast<std::size_t>(safeSamples));
     }
 }
 
@@ -241,27 +292,27 @@ void DSPAnalysisProcessor::parameterChanged(const juce::String&, float) {
     syncWorkerConfig();
 }
 
-void DSPAnalysisProcessor::syncWorkerConfig() {
+void DSPAnalysisProcessor::syncWorkerConfig() noexcept {
     dsp::TransferFunctionConfig cfg;
     cfg.sampleRate = currentSampleRate_.load(std::memory_order_relaxed);
     cfg.fftSize = fftSizeFromIndex(
-        static_cast<int>(apvts_.getRawParameterValue(ParamID::fftSizeIndex)->load()));
+        static_cast<int>(fftSizeIndexParam_->load(std::memory_order_relaxed)));
     cfg.windowType = static_cast<dsp::WindowType>(
-        static_cast<int>(apvts_.getRawParameterValue(ParamID::windowType)->load()));
+        static_cast<int>(windowTypeParam_->load(std::memory_order_relaxed)));
     cfg.averagingMode = static_cast<dsp::AveragingMode>(
-        static_cast<int>(apvts_.getRawParameterValue(ParamID::averagingMode)->load()));
+        static_cast<int>(averagingModeParam_->load(std::memory_order_relaxed)));
     cfg.exponentialAlpha = static_cast<double>(
-        apvts_.getRawParameterValue(ParamID::averagingAlpha)->load());
+        averagingAlphaParam_->load(std::memory_order_relaxed));
     cfg.linearAverageCount = static_cast<std::size_t>(
-        apvts_.getRawParameterValue(ParamID::linearAvgCount)->load());
+        linearAvgCountParam_->load(std::memory_order_relaxed));
     cfg.hopFraction = 0.25;
     cfg.smoothingMode = static_cast<dsp::SmoothingMode>(
-        static_cast<int>(apvts_.getRawParameterValue(ParamID::smoothingMode)->load()));
+        static_cast<int>(smoothingModeParam_->load(std::memory_order_relaxed)));
 
     const bool delayCompOn =
-        apvts_.getRawParameterValue(ParamID::delayCompEnabled)->load() >= 0.5f;
+        delayCompEnabledParam_->load(std::memory_order_relaxed) >= 0.5f;
     const double delayMs = static_cast<double>(
-        apvts_.getRawParameterValue(ParamID::delayCompMs)->load());
+        delayCompMsParam_->load(std::memory_order_relaxed));
     cfg.delayCompensationSamples = delayCompOn ? (delayMs * cfg.sampleRate / 1000.0) : 0.0;
 
     worker_.requestConfigUpdate(cfg);
@@ -270,13 +321,22 @@ void DSPAnalysisProcessor::syncWorkerConfig() {
 void DSPAnalysisProcessor::getStateInformation(juce::MemoryBlock& destData) {
     auto state = apvts_.copyState();
     std::unique_ptr<juce::XmlElement> xml(state.createXml());
-    copyXmlToBinary(*xml, destData);
+    if (xml != nullptr) {
+        copyXmlToBinary(*xml, destData);
+    }
 }
 
 void DSPAnalysisProcessor::setStateInformation(const void* data, int sizeInBytes) {
+    if (data == nullptr || sizeInBytes <= 0) {
+        return;
+    }
     std::unique_ptr<juce::XmlElement> xmlState(getXmlFromBinary(data, sizeInBytes));
     if (xmlState != nullptr && xmlState->hasTagName(apvts_.state.getType())) {
-        apvts_.replaceState(juce::ValueTree::fromXml(*xmlState));
+        auto tree = juce::ValueTree::fromXml(*xmlState);
+        if (tree.isValid()) {
+            apvts_.replaceState(tree);
+            syncWorkerConfig();
+        }
     }
 }
 

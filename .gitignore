@@ -14,9 +14,11 @@ out/
 .DS_Store
 Thumbs.db
 
-# Compiled binaries
+# Compiled binaries & local distribution bundles
 *.dll
 *.lib
 *.a
 *.pdb
 *.ilk
+dist/*.vst3/
+dist/MANUAL_DE_USUARIO.md
